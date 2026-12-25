@@ -71,7 +71,10 @@ async function runDemo(){
   const len=wasm.run_demo_wasm();
   const ms=(performance.now()-t0).toFixed(2);
   const bytes=new Uint8Array(wasm.memory.buffer,wasm.out_ptr(),len);
-  out.textContent=new TextDecoder().decode(bytes)+`Waktu jalan: ${ms} ms\nUkuran WASM: 32 KB`;
+  const text=new TextDecoder().decode(bytes)+`Waktu jalan: ${ms} ms\nUkuran WASM: 32 KB`;
+  out.textContent='';
+  let i=0;
+  const timer=setInterval(()=>{ out.textContent=text.slice(0,++i)+'▌'; if(i>=text.length){clearInterval(timer); out.textContent=text;} },12);
 }
 function taskmgr(){
   const heap=performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(1)+' MB':'tidak dilaporkan browser';
