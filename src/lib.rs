@@ -554,6 +554,16 @@ mod tests {
         assert_eq!(classes[0].superclass_idx, 3);
     }
 
+
+    #[test]
+    fn activity_lifecycle() {
+        let out = demo_activity();
+        assert!(out.contains("MainActivity.onCreate()"));
+        assert!(out.contains("MainActivity.onResume()"));
+        assert!(out.contains("MainActivity.onDestroy()"));
+        assert!(out.contains("Halo dari Clarissa OS"));
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -993,4 +1003,83 @@ pub fn dex_classes(data: &[u8]) -> Result<Vec<DexClass>, String> {
         out.push(DexClass { class_idx: u32at(0), superclass_idx: u32at(8), source_file_idx: u32at(16) });
     }
     Ok(out)
+}
+
+// ---- Framework mini: Activity lifecycle + View (fondasi tampilan aplikasi) ----
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lifecycle {
+    Created,
+    Started,
+    Resumed,
+    Paused,
+    Stopped,
+    Destroyed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextView {
+    pub text: String,
+    pub size_sp: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub name: String,
+    pub state: Lifecycle,
+    pub views: Vec<TextView>,
+    pub log: Vec<String>,
+}
+
+impl Activity {
+    pub fn new(name: &str) -> Self {
+        Activity { name: name.into(), state: Lifecycle::Created, views: Vec::new(), log: vec![format!("{name}.onCreate()")] }
+    }
+    pub fn start(&mut self) {
+        self.state = Lifecycle::Started;
+        self.log.push(format!("{}.onStart()", self.name));
+    }
+    pub fn resume(&mut self) {
+        self.state = Lifecycle::Resumed;
+        self.log.push(format!("{}.onResume()", self.name));
+    }
+    pub fn pause(&mut self) {
+        self.state = Lifecycle::Paused;
+        self.log.push(format!("{}.onPause()", self.name));
+    }
+    pub fn stop(&mut self) {
+        self.state = Lifecycle::Stopped;
+        self.log.push(format!("{}.onStop()", self.name));
+    }
+    pub fn destroy(&mut self) {
+        self.state = Lifecycle::Destroyed;
+        self.log.push(format!("{}.onDestroy()", self.name));
+    }
+    pub fn set_content(&mut self, views: Vec<TextView>) {
+        self.views = views;
+    }
+    /// Render tampilan jadi teks, pengganti SurfaceFlinger tahap awal.
+    pub fn render(&self) -> String {
+        let mut out = format!("[{} · {:?}]\n", self.name, self.state);
+        for v in &self.views {
+            out.push_str(&format!("  ({}) {}\n", v.size_sp, v.text));
+        }
+        out
+    }
+}
+
+pub fn demo_activity() -> String {
+    let mut act = Activity::new("MainActivity");
+    act.set_content(vec![
+        TextView { text: "Halo dari Clarissa OS".into(), size_sp: 24 },
+        TextView { text: "Activity dan View pertama yang jalan di framework Rust.".into(), size_sp: 14 },
+    ]);
+    act.start();
+    act.resume();
+    let mut out = act.render();
+    act.pause();
+    act.stop();
+    act.destroy();
+    out.push_str(&act.log.join("\n"));
+    out.push('\n');
+    out
 }
