@@ -23,7 +23,7 @@ Jujur soal jalurnya:
 1. ✅ Interpreter ARM64 + penerjemah syscall
 2. ✅ Parser + installer APK
 3. 🔄 Loader ELF64 ARM64 selesai (PT_LOAD, entry point); linker dinamis berikutnya
-4. ⏳ Runtime DEX mini (pengganti ART: baca classes.dex, eksekusi bytecode)
+4. 🔄 Runtime DEX mini: parser header classes.dex selesai (versi, jumlah string/type/method/class); eksekusi bytecode berikutnya
 5. ⏳ Binder + framework Android (Activity, View, SurfaceFlinger mini)
 6. ⏳ Toko aplikasi sendiri (katalog APK, unduh, pasang, perbarui)
 7. ⚠️ Play Store resmi Google butuh Google Mobile Services + sertifikasi

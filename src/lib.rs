@@ -480,6 +480,21 @@ mod tests {
         assert_eq!(cpu.pc, CODE_BASE);
     }
 
+
+    #[test]
+    fn dex_parser() {
+        let mut dex = vec![0u8; 112];
+        dex[0..8].copy_from_slice(b"dex\n035\x00");
+        dex[56..60].copy_from_slice(&123u32.to_le_bytes());
+        dex[64..68].copy_from_slice(&45u32.to_le_bytes());
+        dex[88..92].copy_from_slice(&67u32.to_le_bytes());
+        dex[96..100].copy_from_slice(&8u32.to_le_bytes());
+        let info = parse_dex(&dex).unwrap();
+        assert_eq!(info.version, "035");
+        assert_eq!(info.string_count, 123);
+        assert_eq!(info.class_count, 8);
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -649,4 +664,29 @@ pub fn load_elf(cpu: &mut Cpu, data: &[u8]) -> Result<ElfInfo, String> {
     }
     cpu.pc = entry & 0xFFFF;
     Ok(ElfInfo { entry, segments, machine })
+}
+
+// ---- Parser DEX: fondasi runtime pengganti ART ----
+#[derive(Debug, Clone, PartialEq)]
+pub struct DexInfo {
+    pub version: String,
+    pub string_count: u32,
+    pub type_count: u32,
+    pub method_count: u32,
+    pub class_count: u32,
+}
+
+pub fn parse_dex(data: &[u8]) -> Result<DexInfo, String> {
+    if data.len() < 112 || &data[0..4] != b"dex\n" {
+        return Err("bukan file DEX".into());
+    }
+    let version = String::from_utf8_lossy(&data[4..7]).into_owned();
+    let u32at = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+    Ok(DexInfo {
+        version,
+        string_count: u32at(56),
+        type_count: u32at(64),
+        method_count: u32at(88),
+        class_count: u32at(96),
+    })
 }
