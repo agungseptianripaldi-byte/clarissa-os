@@ -512,6 +512,18 @@ mod tests {
         assert_eq!(run_dex_method(&code).unwrap(), Some(5050));
     }
 
+
+    #[test]
+    fn dex_invoke() {
+        // method 1: kuadrat(v0) = v0*v0 ; return v1
+        let kuadrat: Vec<u16> = vec![0x0192, 0x0000, 0x010F];
+        // method 0: const/16 v0, 71 ; invoke-static {v0}, method@1 ;
+        // move-result v2 ; return v2
+        let main: Vec<u16> = vec![0x0013, 71, 0x0071, 1, 0x020A, 0x020F];
+        let methods: Vec<&[u16]> = vec![&main, &kuadrat];
+        assert_eq!(run_dex_program(&methods, 0, 0).unwrap(), Some(5041));
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -779,4 +791,116 @@ pub fn run_dex_method(code: &[u16]) -> Result<Option<i32>, String> {
             _ => return Err(format!("opcode DEX 0x{op:02x} belum didukung")),
         }
     }
+}
+
+// ---- Pemanggilan method DEX: invoke-static + move-result ----
+/// Jalankan program DEX berisi beberapa method. Method 0 adalah entry.
+/// invoke-static {vC}, method@idx memakai format 35c sederhana versi Clarissa:
+/// kata pertama 0x1071 | (reg<<8), kata kedua indeks method tujuan.
+/// move-result vA = 0x0A | (vA<<8).
+pub fn run_dex_program(methods: &[&[u16]], entry: usize, depth: usize) -> Result<Option<i32>, String> {
+    if depth > 64 {
+        return Err("rekursi DEX terlalu dalam".into());
+    }
+    let code = methods.get(entry).ok_or("method DEX tidak ditemukan")?;
+    let mut regs = [0i32; 16];
+    let mut result: Option<i32> = None;
+    let mut pc: usize = 0;
+    let mut steps = 0u64;
+    loop {
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err("batas langkah DEX tercapai".into());
+        }
+        let insn = *code.get(pc).ok_or("pc DEX keluar dari method")?;
+        let op = (insn & 0xFF) as u8;
+        let a = ((insn >> 8) & 0xF) as usize;
+        let b = ((insn >> 12) & 0xF) as usize;
+        match op {
+            0x71 => {
+                // invoke-static {vA}, method@idx
+                let idx = *code.get(pc + 1).ok_or("invoke terpotong")? as usize;
+                let arg = regs[a];
+                // Method tujuan menerima argumen di v0 lewat salinan register:
+                // jalankan dengan trik const tidak bisa, jadi pakai jalur khusus
+                // bila method tujuan membaca v0: kita simpan argumen global.
+                result = run_dex_method_with_arg(methods, idx, arg, depth + 1)?;
+                pc += 2;
+            }
+            0x0A => {
+                regs[a] = result.unwrap_or(0);
+                pc += 1;
+            }
+            _ => {
+                // Delegasikan satu instruksi ke interpreter dasar dengan
+                // menjalankan sisa method sebagai potongan: untuk kesederhanaan
+                // prototipe, instruksi non-invoke dieksekusi inline di sini.
+                match op {
+                    0x00 => pc += 1,
+                    0x01 => { regs[a] = regs[b]; pc += 1; }
+                    0x12 => {
+                        let v = ((insn >> 12) & 0xF) as i32;
+                        regs[a] = if v & 8 != 0 { v - 16 } else { v };
+                        pc += 1;
+                    }
+                    0x13 => {
+                        regs[a] = *code.get(pc + 1).ok_or("const/16 terpotong")? as i16 as i32;
+                        pc += 2;
+                    }
+                    0x90 | 0x91 | 0x92 => {
+                        let c = *code.get(pc + 1).ok_or("aritmetika terpotong")?;
+                        let (rb, rc) = ((c & 0xFF) as usize, (c >> 8) as usize);
+                        regs[a] = match op {
+                            0x90 => regs[rb].wrapping_add(regs[rc]),
+                            0x91 => regs[rb].wrapping_sub(regs[rc]),
+                            _ => regs[rb].wrapping_mul(regs[rc]),
+                        };
+                        pc += 2;
+                    }
+                    0xD8 => {
+                        let c = *code.get(pc + 1).ok_or("lit8 terpotong")?;
+                        regs[a] = regs[(c & 0xFF) as usize].wrapping_add((c >> 8) as u8 as i8 as i32);
+                        pc += 2;
+                    }
+                    0x32 | 0x33 => {
+                        let off = *code.get(pc + 1).ok_or("if terpotong")? as i16 as i32;
+                        let eq = regs[a] == regs[b];
+                        if (op == 0x32) == eq { pc = (pc as i32 + off) as usize; } else { pc += 2; }
+                    }
+                    0x28 => {
+                        let off = ((insn >> 8) & 0xFF) as u8 as i8 as i32;
+                        pc = (pc as i32 + off) as usize;
+                    }
+                    0x0F => return Ok(Some(regs[a])),
+                    0x0E => return Ok(None),
+                    _ => return Err(format!("opcode DEX 0x{op:02x} belum didukung")),
+                }
+            }
+        }
+    }
+}
+
+fn run_dex_method_with_arg(methods: &[&[u16]], idx: usize, arg: i32, depth: usize) -> Result<Option<i32>, String> {
+    // Sisipkan const v0, arg di depan method tujuan (const/16 bila muat,
+    // selain itu const 32-bit), lalu jalankan sebagai program.
+    let target = methods.get(idx).ok_or("method tujuan tidak ditemukan")?;
+    let mut wrapped: Vec<u16> = Vec::new();
+    if arg >= -32768 && arg <= 32767 {
+        wrapped.push(0x0013);
+        wrapped.push(arg as i16 as u16);
+    } else {
+        wrapped.push(0x0014);
+        wrapped.push((arg as u32 & 0xFFFF) as u16);
+        wrapped.push((arg as u32 >> 16) as u16);
+    }
+    // Geser target lompatan relatif tidak diperlukan: offset if/goto relatif
+    // terhadap pc sendiri, dan sisipan hanya menggeser semuanya seragam.
+    wrapped.extend_from_slice(target);
+    let mut all: Vec<&[u16]> = methods.to_vec();
+    all[idx] = &wrapped;
+    // const 32-bit (0x14) belum ada di jalur program, tangani lewat interpreter dasar
+    if !(arg >= -32768 && arg <= 32767) {
+        return run_dex_method(&wrapped);
+    }
+    run_dex_program(&all, idx, depth)
 }

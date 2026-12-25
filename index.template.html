@@ -51,6 +51,8 @@ function home(){
     <button class="app" onclick="pengaturan()"><span class="ico" style="background:#607d8b">⚙</span>Pengaturan</button>
     <button class="app" onclick="pasang()"><span class="ico" style="background:#2e7d4f">⬇</span>Pasang APK</button>
     <button class="app" onclick="playstore()"><span class="ico" style="background:#1565c0">▶</span>Play Store</button>
+    <button class="app" onclick="game()"><span class="ico" style="background:#6a1b9a">◆</span>Game Ular</button>
+    <button class="app" onclick="aplikasiSaya()"><span class="ico" style="background:#00838f">▣</span>Aplikasi Saya</button>
   </div>`;
 }
 function win(title,body){screen.innerHTML=`<div class="window"><button class="back" onclick="home()">‹ Kembali</button><h2>${title}</h2>${body}</div>`}
@@ -108,7 +110,13 @@ function pasang(){
     new Uint8Array(wasm.memory.buffer,wasm.apk_buf_ptr(),buf.length).set(buf);
     const len=wasm.install_apk(buf.length);
     const bytes=new Uint8Array(wasm.memory.buffer,wasm.apk_out_ptr(),len);
-    out.textContent=new TextDecoder().decode(bytes);
+    const report=new TextDecoder().decode(bytes);
+    out.textContent=report;
+    if(report.includes('APK valid')){
+      const apps=JSON.parse(localStorage.getItem('clarissa_apps')||'[]');
+      apps.push({name:f.name,size:f.size,at:new Date().toISOString()});
+      localStorage.setItem('clarissa_apps',JSON.stringify(apps));
+    }
   };
 }
 function playstore(){
@@ -120,6 +128,44 @@ function playstore(){
   <div class="kv"><span>5. Binder + framework Android</span><b>belum</b></div>
   <div class="kv"><span>6. Toko aplikasi sendiri</span><b>belum</b></div>
   <p style="color:#9fb0bd;font-size:13px">Sambil jalan, APK dari luar bisa dipasang lewat menu Pasang APK.</p>`);
+}
+
+function aplikasiSaya(){
+  const apps=JSON.parse(localStorage.getItem('clarissa_apps')||'[]');
+  const bawaan=[{name:'Game Ular (bawaan)',size:0},{name:'Terminal ARM64 (bawaan)',size:0}];
+  const semua=[...bawaan,...apps];
+  win('Aplikasi Saya', semua.map(a=>`<div class="folder"><span>▣ ${a.name}</span><span style="color:#9fb0bd">${a.size?Math.round(a.size/1024)+' KB':'sistem'}</span></div>`).join('')+
+  '<p style="color:#9fb0bd;font-size:13px">APK yang kakak pasang lewat menu Pasang APK masuk daftar ini. Game bawaan bisa langsung dimainkan dari layar utama.</p>');
+}
+function game(){
+  win('Game Ular',`<canvas id="ular" width="300" height="300" style="background:#0a0e11;border-radius:10px;width:100%"></canvas>
+  <p style="font-size:13px;color:#cfe3d4">Geser di layar atau pakai tombol. Makan titik hijau, jangan nabrak dinding atau badan sendiri.</p>
+  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+    <span></span><button class="run" onclick="arah(0,-1)">▲</button><span></span>
+    <button class="run" onclick="arah(-1,0)">◀</button><button class="run" onclick="arah(0,1)">▼</button><button class="run" onclick="arah(1,0)">▶</button>
+  </div><p id="skor" style="font-size:14px"></p>`);
+  const c=document.getElementById('ular'),x=c.getContext('2d');
+  let ular=[{x:7,y:7}],d={x:1,y:0},makanan={x:11,y:7},skor=0,hidup=true;
+  window.arah=(dx,dy)=>{if(d.x!==-dx||d.y!==-dy)d={x:dx,y:dy}};
+  let sx=0,sy=0;
+  c.ontouchstart=e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY};
+  c.ontouchmove=e=>{const dx=e.touches[0].clientX-sx,dy=e.touches[0].clientY-sy;
+    if(Math.abs(dx)>24||Math.abs(dy)>24){arah(Math.abs(dx)>Math.abs(dy)?Math.sign(dx):0,Math.abs(dx)>Math.abs(dy)?0:Math.sign(dy));sx=e.touches[0].clientX;sy=e.touches[0].clientY}};
+  const timer=setInterval(()=>{
+    if(!document.getElementById('ular')){clearInterval(timer);return}
+    if(!hidup)return;
+    const kepala={x:ular[0].x+d.x,y:ular[0].y+d.y};
+    if(kepala.x<0||kepala.y<0||kepala.x>=15||kepala.y>=15||ular.some(s=>s.x===kepala.x&&s.y===kepala.y)){
+      hidup=false;document.getElementById('skor').textContent='Game over. Skor '+skor+'. Tekan Kembali lalu buka lagi buat main ulang.';return;
+    }
+    ular.unshift(kepala);
+    if(kepala.x===makanan.x&&kepala.y===makanan.y){skor+=10;makanan={x:Math.floor(Math.random()*15),y:Math.floor(Math.random()*15)}}
+    else ular.pop();
+    x.fillStyle='#0a0e11';x.fillRect(0,0,300,300);
+    x.fillStyle='#2e7d4f';x.fillRect(makanan.x*20+2,makanan.y*20+2,16,16);
+    ular.forEach((s,i)=>{x.fillStyle=i?'#7ac74f':'#c6ff7a';x.fillRect(s.x*20+1,s.y*20+1,18,18)});
+    document.getElementById('skor').textContent='Skor: '+skor;
+  },180);
 }
 home();
 </script></body></html>
