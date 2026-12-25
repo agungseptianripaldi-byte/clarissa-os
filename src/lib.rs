@@ -524,6 +524,36 @@ mod tests {
         assert_eq!(run_dex_program(&methods, 0, 0).unwrap(), Some(5041));
     }
 
+
+    #[test]
+    fn dex_strings_and_classes() {
+        // DEX sintetis: 2 string, 1 class
+        let mut dex = vec![0u8; 112];
+        dex[0..8].copy_from_slice(b"dex\n035\x00");
+        dex[56..60].copy_from_slice(&2u32.to_le_bytes()); // string_ids_size
+        dex[60..64].copy_from_slice(&112u32.to_le_bytes()); // string_ids_off
+        dex[96..100].copy_from_slice(&1u32.to_le_bytes()); // class_defs_size
+        dex[100..104].copy_from_slice(&160u32.to_le_bytes()); // class_defs_off
+        // string_ids: offset ke data string
+        dex.extend_from_slice(&120u32.to_le_bytes());
+        dex.extend_from_slice(&128u32.to_le_bytes());
+        dex.extend_from_slice(&[5]); dex.extend_from_slice(b"halo!\x00"); // 121..127
+        dex.push(0);
+        dex.extend_from_slice(&[10]); dex.extend_from_slice(b"ClarissaOS\x00"); // 129..
+        while dex.len() < 160 { dex.push(0); }
+        let mut class_def = [0u8; 32];
+        class_def[0..4].copy_from_slice(&7u32.to_le_bytes());
+        class_def[8..12].copy_from_slice(&3u32.to_le_bytes());
+        class_def[16..20].copy_from_slice(&1u32.to_le_bytes());
+        dex.extend_from_slice(&class_def);
+        let strings = dex_strings(&dex).unwrap();
+        assert_eq!(strings, vec!["halo!".to_string(), "ClarissaOS".to_string()]);
+        let classes = dex_classes(&dex).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].class_idx, 7);
+        assert_eq!(classes[0].superclass_idx, 3);
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -903,4 +933,64 @@ fn run_dex_method_with_arg(methods: &[&[u16]], idx: usize, arg: i32, depth: usiz
         return run_dex_method(&wrapped);
     }
     run_dex_program(&all, idx, depth)
+}
+
+// ---- String pool + class loading DEX ----
+fn read_uleb128(data: &[u8], mut off: usize) -> Result<(u32, usize), String> {
+    let mut result: u32 = 0;
+    let mut shift = 0;
+    loop {
+        let byte = *data.get(off).ok_or("uleb128 terpotong")?;
+        off += 1;
+        result |= ((byte & 0x7F) as u32) << shift;
+        if byte & 0x80 == 0 {
+            return Ok((result, off));
+        }
+        shift += 7;
+        if shift >= 35 {
+            return Err("uleb128 terlalu panjang".into());
+        }
+    }
+}
+
+pub fn dex_strings(data: &[u8]) -> Result<Vec<String>, String> {
+    let info = parse_dex(data)?;
+    let ids_off = u32::from_le_bytes(data[60..64].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    for i in 0..info.string_count as usize {
+        let p = ids_off + i * 4;
+        if p + 4 > data.len() {
+            return Err("string_ids DEX rusak".into());
+        }
+        let str_off = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        let (_len, start) = read_uleb128(data, str_off)?;
+        let mut end = start;
+        while end < data.len() && data[end] != 0 {
+            end += 1;
+        }
+        out.push(String::from_utf8_lossy(&data[start..end]).into_owned());
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DexClass {
+    pub class_idx: u32,
+    pub superclass_idx: u32,
+    pub source_file_idx: u32,
+}
+
+pub fn dex_classes(data: &[u8]) -> Result<Vec<DexClass>, String> {
+    let info = parse_dex(data)?;
+    let defs_off = u32::from_le_bytes(data[100..104].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    for i in 0..info.class_count as usize {
+        let p = defs_off + i * 32;
+        if p + 32 > data.len() {
+            return Err("class_defs DEX rusak".into());
+        }
+        let u32at = |off: usize| u32::from_le_bytes(data[p + off..p + off + 4].try_into().unwrap());
+        out.push(DexClass { class_idx: u32at(0), superclass_idx: u32at(8), source_file_idx: u32at(16) });
+    }
+    Ok(out)
 }
