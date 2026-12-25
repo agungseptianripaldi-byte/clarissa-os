@@ -495,6 +495,23 @@ mod tests {
         assert_eq!(info.class_count, 8);
     }
 
+
+    #[test]
+    fn dex_bytecode() {
+        // const/4 v0, 0 ; const/4 v1, 1 ; loop: add-int v0, v0, v1 ;
+        // add-int/lit8 v1, v1, 1 ; const/16 v2, 101 ; if-ne v1, v2, loop ; return v0
+        let code: Vec<u16> = vec![
+            0x0012,             // const/4 v0, 0
+            0x1112,             // const/4 v1, 1
+            0x0090, 0x0100,     // add-int v0, v0, v1
+            0x01D8, 0x0101,     // add-int/lit8 v1, v1, 1
+            0x0213, 101,        // const/16 v2, 101
+            0x2133, (-6i16) as u16, // if-ne v1, v2, -6 (ke add-int)
+            0x000F,             // return v0
+        ];
+        assert_eq!(run_dex_method(&code).unwrap(), Some(5050));
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -689,4 +706,77 @@ pub fn parse_dex(data: &[u8]) -> Result<DexInfo, String> {
         method_count: u32at(88),
         class_count: u32at(96),
     })
+}
+
+// ---- Interpreter bytecode DEX mini: fondasi eksekusi aplikasi ----
+/// Jalankan method DEX sederhana. Register file 16 x i32.
+/// Opcode yang didukung: nop, move, const/4, const/16, const,
+/// add-int, sub-int, mul-int, add-int/lit8, if-eq, if-ne, goto, return, return-void.
+pub fn run_dex_method(code: &[u16]) -> Result<Option<i32>, String> {
+    let mut regs = [0i32; 16];
+    let mut pc: usize = 0;
+    let mut steps = 0u64;
+    loop {
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err("batas langkah DEX tercapai".into());
+        }
+        let insn = *code.get(pc).ok_or("pc DEX keluar dari method")?;
+        let op = (insn & 0xFF) as u8;
+        let a = ((insn >> 8) & 0xF) as usize;
+        let b = ((insn >> 12) & 0xF) as usize;
+        match op {
+            0x00 => pc += 1,                                     // nop
+            0x01 => { regs[a] = regs[b]; pc += 1; }              // move
+            0x12 => {                                            // const/4
+                let v = ((insn >> 12) & 0xF) as i32;
+                regs[a] = if v & 8 != 0 { v - 16 } else { v };
+                pc += 1;
+            }
+            0x13 => {                                            // const/16
+                let v = *code.get(pc + 1).ok_or("const/16 terpotong")? as i16;
+                regs[a] = v as i32;
+                pc += 2;
+            }
+            0x14 => {                                            // const
+                let lo = *code.get(pc + 1).ok_or("const terpotong")? as u32;
+                let hi = *code.get(pc + 2).ok_or("const terpotong")? as u32;
+                regs[a] = ((hi << 16) | lo) as i32;
+                pc += 3;
+            }
+            0x90 | 0x91 | 0x92 => {                              // add/sub/mul-int
+                let c = *code.get(pc + 1).ok_or("aritmetika terpotong")?;
+                let (rb, rc) = ((c & 0xFF) as usize, (c >> 8) as usize);
+                regs[a] = match op {
+                    0x90 => regs[rb].wrapping_add(regs[rc]),
+                    0x91 => regs[rb].wrapping_sub(regs[rc]),
+                    _ => regs[rb].wrapping_mul(regs[rc]),
+                };
+                pc += 2;
+            }
+            0xD8 => {                                            // add-int/lit8
+                let c = *code.get(pc + 1).ok_or("lit8 terpotong")?;
+                let rb = (c & 0xFF) as usize;
+                let lit = (c >> 8) as u8 as i8 as i32;
+                regs[a] = regs[rb].wrapping_add(lit);
+                pc += 2;
+            }
+            0x32 | 0x33 => {                                     // if-eq / if-ne
+                let off = *code.get(pc + 1).ok_or("if terpotong")? as i16 as i32;
+                let eq = regs[a] == regs[b];
+                if (op == 0x32) == eq {
+                    pc = (pc as i32 + off) as usize;
+                } else {
+                    pc += 2;
+                }
+            }
+            0x28 => {                                            // goto
+                let off = ((insn >> 8) & 0xFF) as u8 as i8 as i32;
+                pc = (pc as i32 + off) as usize;
+            }
+            0x0F => return Ok(Some(regs[a])),                    // return
+            0x0E => return Ok(None),                             // return-void
+            _ => return Err(format!("opcode DEX 0x{op:02x} belum didukung")),
+        }
+    }
 }
