@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clarissa OS — Rust + WASM ARM64</title>
+<style>
+*{box-sizing:border-box;font-family:system-ui,sans-serif}
+body{margin:0;background:#101418;color:#e8ecef;display:flex;flex-direction:column;align-items:center;padding:16px;gap:12px}
+h1{font-size:18px;margin:4px 0 0}.sub{color:#9fb0bd;font-size:13px;text-align:center;max-width:520px}
+.phone{width:min(380px,94vw);aspect-ratio:9/18.5;background:linear-gradient(160deg,#1b3a4b,#0d2818);border-radius:28px;border:3px solid #2b333b;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 18px 50px #0009}
+.status{display:flex;justify-content:space-between;padding:8px 16px;font-size:12px;background:#0006}
+.screen{flex:1;padding:14px;overflow:auto}
+.clock{font-size:42px;font-weight:200;margin:18px 0 2px}.date{color:#cfe3d4;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:28px}
+.app{background:none;border:0;color:#fff;cursor:pointer;font-size:12px;display:flex;flex-direction:column;align-items:center;gap:6px}
+.ico{width:52px;height:52px;border-radius:14px;display:grid;place-items:center;font-size:24px}
+.window{background:#171d23;border-radius:16px;padding:14px;min-height:70%}
+.window h2{margin:0 0 10px;font-size:16px}
+.folder{display:flex;justify-content:space-between;padding:10px 4px;border-bottom:1px solid #ffffff14;font-size:14px}
+pre{background:#0a0e11;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:12.5px;line-height:1.55;min-height:180px}
+button.run{background:#2e7d4f;color:#fff;border:0;border-radius:10px;padding:11px 16px;font-size:14px;cursor:pointer;width:100%}
+.back{background:#ffffff1c;color:#fff;border:0;border-radius:8px;padding:7px 12px;cursor:pointer;margin-bottom:10px}
+.kv{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #ffffff14;font-size:14px}
+.nav{display:flex;justify-content:center;gap:44px;padding:10px;background:#0007;font-size:16px}
+</style></head><body>
+<h1>Clarissa OS</h1>
+<div class="sub">Interpreter ARM64 ditulis Rust, dikompilasi WebAssembly (32 KB), syscall Linux diterjemahkan ke host. Fondasi arsitektur kayak Mungil, bukan Android utuh: belum bisa APK, ART, atau Binder.</div>
+<div class="phone">
+  <div class="status"><span id="jam">--:--</span><span>Clarissa OS · 3 MB RAM</span><span>4G ▰▰▰▱</span></div>
+  <div class="screen" id="screen"></div>
+  <div class="nav"><span>◁</span><span>○</span><span>▢</span></div>
+</div>
+<script>
+const WASM_B64="__WASM_B64__";
+let wasm=null;
+async function loadWasm(){
+  const bin=Uint8Array.from(atob(WASM_B64),c=>c.charCodeAt(0));
+  const {instance}=await WebAssembly.instantiate(bin,{});
+  wasm=instance.exports;
+}
+const screen=document.getElementById('screen');
+function tick(){const d=new Date();document.getElementById('jam').textContent=d.toTimeString().slice(0,5)}
+tick();setInterval(tick,10000);
+function home(){
+  const d=new Date();
+  screen.innerHTML=`<div class="clock">${d.toTimeString().slice(0,5)}</div>
+  <div class="date">${d.toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long'})} · Android 11 (simulasi kulit)</div>
+  <div class="grid">
+    <button class="app" onclick="berkas()"><span class="ico" style="background:#e8a33d">▦</span>Berkas</button>
+    <button class="app" onclick="terminal()"><span class="ico" style="background:#263238">&gt;_</span>Terminal</button>
+    <button class="app" onclick="taskmgr()"><span class="ico" style="background:#546e7a">≣</span>Task Mgr</button>
+    <button class="app" onclick="pengaturan()"><span class="ico" style="background:#607d8b">⚙</span>Pengaturan</button>
+    <button class="app" onclick="pasang()"><span class="ico" style="background:#2e7d4f">⬇</span>Pasang APK</button>
+    <button class="app" onclick="playstore()"><span class="ico" style="background:#1565c0">▶</span>Play Store</button>
+  </div>`;
+}
+function win(title,body){screen.innerHTML=`<div class="window"><button class="back" onclick="home()">‹ Kembali</button><h2>${title}</h2>${body}</div>`}
+function berkas(){
+  const f=[['DCIM','hari ini'],['Documents','hari ini'],['Download','hari ini'],['Movies','hari ini'],['Music','hari ini'],['Pictures','hari ini']];
+  win('Berkas',f.map(x=>`<div class="folder"><span>▦ ${x[0]}</span><span style="color:#9fb0bd">${x[1]}</span></div>`).join('')+
+  '<p style="color:#9fb0bd;font-size:13px">Folder tamu di memori interpreter, sama kayak screenshot Mungil.</p>');
+}
+function terminal(){
+  win('Terminal ARM64',`<pre id="out">Siap. Tekan tombol buat menjalankan program ARM64 asli di interpreter Rust+WASM.</pre>
+  <button class="run" onclick="runDemo()">Jalankan program ARM64</button>`);
+}
+async function runDemo(){
+  const out=document.getElementById('out');
+  out.textContent='Memuat WASM...';
+  if(!wasm) await loadWasm();
+  const t0=performance.now();
+  const len=wasm.run_demo_wasm();
+  const ms=(performance.now()-t0).toFixed(2);
+  const bytes=new Uint8Array(wasm.memory.buffer,wasm.out_ptr(),len);
+  out.textContent=new TextDecoder().decode(bytes)+`Waktu jalan: ${ms} ms\nUkuran WASM: 32 KB`;
+}
+function taskmgr(){
+  const heap=performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(1)+' MB':'tidak dilaporkan browser';
+  win('Task Manager',`
+  <div class="kv"><span>Clarissa OS (proses tamu)</span><b>3,1 MB</b></div>
+  <div class="kv"><span>RAM tamu interpreter</span><b>64 KB</b></div>
+  <div class="kv"><span>Ukuran WASM Rust</span><b>32 KB</b></div>
+  <div class="kv"><span>Heap JS halaman ini</span><b>${heap}</b></div>
+  <p style="color:#9fb0bd;font-size:13px">Angka 3,1 MB itu gaya screenshot aslinya. Yang beneran terukur: WASM 32 KB dan RAM tamu 64 KB. Browser-nya sendiri tetap makan jauh lebih besar, itu yang sering nggak dihitung di klaim 4 MB.</p>`);
+}
+function pengaturan(){
+  win('Pengaturan',`
+  <div class="kv"><span>Versi Android</span><b>11 (kulit simulasi)</b></div>
+  <div class="kv"><span>CPU tamu</span><b>ARM64 interpreter</b></div>
+  <div class="kv"><span>Mesin</span><b>Rust → WebAssembly</b></div>
+  <div class="kv"><span>Syscall</span><b>write, getpid, exit</b></div>
+  <div class="kv"><span>APK / ART / Binder</span><b>belum ada</b></div>`);
+}
+
+function pasang(){
+  win('Pasang aplikasi',`<p style="font-size:14px;color:#cfe3d4">Pilih file .apk dari HP kakak. Parser installer Rust akan memeriksa manifest, dex, dan library native-nya.</p>
+  <input type="file" accept=".apk" id="apkfile" style="width:100%;margin:10px 0">
+  <pre id="apkout">Belum ada APK dipilih. Maks 8 MB untuk prototipe ini.</pre>`);
+  document.getElementById('apkfile').onchange=async e=>{
+    const f=e.target.files[0]; if(!f) return;
+    const out=document.getElementById('apkout');
+    if(f.size>8*1024*1024){out.textContent='APK lebih dari 8 MB, prototipe belum muat.';return}
+    out.textContent='Memasang '+f.name+'...';
+    if(!wasm) await loadWasm();
+    const buf=new Uint8Array(await f.arrayBuffer());
+    new Uint8Array(wasm.memory.buffer,wasm.apk_buf_ptr(),buf.length).set(buf);
+    const len=wasm.install_apk(buf.length);
+    const bytes=new Uint8Array(wasm.memory.buffer,wasm.apk_out_ptr(),len);
+    out.textContent=new TextDecoder().decode(bytes);
+  };
+}
+function playstore(){
+  win('Play Store',`<p style="font-size:14px;line-height:1.6">Target akhir proyek ini. Jujurnya, Play Store resmi butuh Google Mobile Services dan sertifikasi Google, tidak bisa ditiru bebas. Jalur realistisnya:</p>
+  <div class="kv"><span>1. Interpreter ARM64 + syscall</span><b>selesai</b></div>
+  <div class="kv"><span>2. Parser + installer APK</span><b>selesai</b></div>
+  <div class="kv"><span>3. Loader ELF + linker dinamis</span><b>berikutnya</b></div>
+  <div class="kv"><span>4. Runtime DEX (ART mini)</span><b>belum</b></div>
+  <div class="kv"><span>5. Binder + framework Android</span><b>belum</b></div>
+  <div class="kv"><span>6. Toko aplikasi sendiri</span><b>belum</b></div>
+  <p style="color:#9fb0bd;font-size:13px">Sambil jalan, APK dari luar bisa dipasang lewat menu Pasang APK.</p>`);
+}
+home();
+</script></body></html>

@@ -1,0 +1,45 @@
+# Clarissa OS (Android 11) — Rust + WebAssembly
+
+Sistem Android 11 mini yang dibangun dari nol pakai Rust, jalan di browser.
+Arsitekturnya meniru pendekatan Mungil: interpreter ARM64 tanpa JIT,
+syscall Linux/Android diterjemahkan (di-rewrite) ke host, semua dikompilasi
+ke WebAssembly. Bukan emulator full-system, bukan cloud phone.
+
+## Status sekarang (teruji)
+- Interpreter ARM64 (Rust → WASM 32 KB): MOVZ/MOVK, ADD/SUB imm+reg,
+  ADDS/SUBS/CMP, LDR/STR, LDRB/STRB, B/BL, B.cond, CBZ/CBNZ, SVC, RET, NOP
+- Penerjemah syscall: `write`, `getpid`, `exit` (konvensi Linux ARM64, x8)
+- Program ARM64 asli jalan: cetak pesan + loop 1..100 = 5050, 413 instruksi
+- Loader ELF64 ARM64: validasi header, muat segmen PT_LOAD ke RAM tamu, lompat ke entry point
+- Parser + installer APK tanpa dependensi: validasi ZIP, AndroidManifest.xml,
+  classes.dex, library native `lib/*.so`, ukuran terpasang
+- Kulit Android 11 di browser: Berkas, Terminal, Task Manager, Pengaturan,
+  Pasang APK (pilih file .apk, maks 8 MB), Play Store (roadmap)
+- RAM tamu interpreter 64 KB
+
+## Target: sampai bisa Play Store dan install aplikasi
+Jujur soal jalurnya:
+
+1. ✅ Interpreter ARM64 + penerjemah syscall
+2. ✅ Parser + installer APK
+3. 🔄 Loader ELF64 ARM64 selesai (PT_LOAD, entry point); linker dinamis berikutnya
+4. ⏳ Runtime DEX mini (pengganti ART: baca classes.dex, eksekusi bytecode)
+5. ⏳ Binder + framework Android (Activity, View, SurfaceFlinger mini)
+6. ⏳ Toko aplikasi sendiri (katalog APK, unduh, pasang, perbarui)
+7. ⚠️ Play Store resmi Google butuh Google Mobile Services + sertifikasi
+   Google. Itu tidak bisa ditiru secara bebas/ilegal. Target realistisnya
+   toko aplikasi sendiri yang kompatibel APK, plus sideload APK dari luar.
+
+Interpreter tanpa JIT akan lambat untuk game berat. Itu trade-off yang sama
+dengan Mungil: kecil dan ringan, bukan kencang.
+
+## Jalan
+```sh
+cargo test --release
+cargo run --release
+cargo build --release --target wasm32-unknown-unknown --lib
+```
+Buka `index.html` di browser (WASM tertanam base64, satu file 49 KB).
+
+## Lisensi
+MIT

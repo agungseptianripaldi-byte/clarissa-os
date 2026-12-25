@@ -1,0 +1,652 @@
+//! Clarissa OS: interpreter ARM64 kecil + penerjemah syscall Linux/Android,
+//! ditulis Rust, dikompilasi ke WebAssembly. Ini fondasi arsitektur yang sama
+//! dengan klaim Mungil (Rust + WASM + interpreter ARM64 + rewrite syscall),
+//! bukan Android utuh: belum ada ART, Binder, SurfaceFlinger, atau APK.
+
+pub const GUEST_RAM: usize = 64 * 1024;
+pub const CODE_BASE: u64 = 0x1000;
+pub const DATA_BASE: u64 = 0x8000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trap {
+    Exit(u64),
+    UnknownInstruction(u32, u64),
+    BadMemory(u64),
+    UnknownSyscall(u64),
+    StepLimit,
+}
+
+pub struct Cpu {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub nzcv: u8, // N Z C V
+    pub mem: Box<[u8; GUEST_RAM]>,
+    pub output: Vec<u8>,
+    pub steps: u64,
+    pub syscalls: Vec<String>,
+}
+
+impl Cpu {
+    pub fn new() -> Self {
+        Cpu {
+            x: [0; 31],
+            sp: GUEST_RAM as u64 - 16,
+            pc: CODE_BASE,
+            nzcv: 0,
+            mem: Box::new([0; GUEST_RAM]),
+            output: Vec::new(),
+            steps: 0,
+            syscalls: Vec::new(),
+        }
+    }
+
+    pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), Trap> {
+        let a = addr as usize;
+        if a + bytes.len() > GUEST_RAM {
+            return Err(Trap::BadMemory(addr));
+        }
+        self.mem[a..a + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read32(&self, addr: u64) -> Result<u32, Trap> {
+        let a = addr as usize;
+        if a + 4 > GUEST_RAM {
+            return Err(Trap::BadMemory(addr));
+        }
+        Ok(u32::from_le_bytes(self.mem[a..a + 4].try_into().unwrap()))
+    }
+    fn read64(&self, addr: u64) -> Result<u64, Trap> {
+        let a = addr as usize;
+        if a + 8 > GUEST_RAM {
+            return Err(Trap::BadMemory(addr));
+        }
+        Ok(u64::from_le_bytes(self.mem[a..a + 8].try_into().unwrap()))
+    }
+    fn write64(&mut self, addr: u64, v: u64) -> Result<(), Trap> {
+        let a = addr as usize;
+        if a + 8 > GUEST_RAM {
+            return Err(Trap::BadMemory(addr));
+        }
+        self.mem[a..a + 8].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+    fn reg(&self, i: u32) -> u64 {
+        if i == 31 { 0 } else { self.x[i as usize] }
+    }
+    fn set_reg(&mut self, i: u32, v: u64) {
+        if i != 31 {
+            self.x[i as usize] = v;
+        }
+    }
+    fn set_flags(&mut self, res: u64, a: u64, b: u64, sub: bool) {
+        let n = (res >> 63) as u8;
+        let z = if res == 0 { 1 } else { 0 };
+        let c = if sub {
+            if a >= b { 1 } else { 0 }
+        } else if res < a {
+            1
+        } else {
+            0
+        };
+        let v = if sub {
+            (((a ^ b) & (a ^ res)) >> 63) as u8
+        } else {
+            ((!(a ^ b) & (a ^ res)) >> 63) as u8
+        };
+        self.nzcv = (n << 3) | (z << 2) | (c << 1) | v;
+    }
+    fn cond(&self, c: u32) -> bool {
+        let n = (self.nzcv >> 3) & 1 == 1;
+        let z = (self.nzcv >> 2) & 1 == 1;
+        let carry = (self.nzcv >> 1) & 1 == 1;
+        let v = self.nzcv & 1 == 1;
+        match c {
+            0 => z,                 // EQ
+            1 => !z,                // NE
+            2 => carry,             // CS
+            3 => !carry,            // CC
+            4 => n,                 // MI
+            5 => !n,                // PL
+            6 => v,                 // VS
+            7 => !v,                // VC
+            8 => carry && !z,       // HI
+            9 => !carry || z,       // LS
+            10 => n == v,           // GE
+            11 => n != v,           // LT
+            12 => !z && (n == v),   // GT
+            13 => z || (n != v),    // LE
+            _ => true,              // AL
+        }
+    }
+
+    fn syscall(&mut self) -> Result<(), Trap> {
+        // Konvensi Linux ARM64: nomor di x8, argumen x0..x5, hasil x0.
+        let nr = self.x[8];
+        match nr {
+            64 => {
+                // write(fd, buf, len)
+                let (fd, buf, len) = (self.x[0], self.x[1], self.x[2]);
+                let (b, l) = (buf as usize, len as usize);
+                if b + l > GUEST_RAM {
+                    return Err(Trap::BadMemory(buf));
+                }
+                let data = self.mem[b..b + l].to_vec();
+                self.syscalls.push(format!("write(fd={fd}, len={len})"));
+                self.output.extend_from_slice(&data);
+                self.x[0] = len;
+            }
+            172 => {
+                self.syscalls.push("getpid()".into());
+                self.x[0] = 4242;
+            }
+            93 | 94 => {
+                self.syscalls.push(format!("exit({})", self.x[0]));
+                return Err(Trap::Exit(self.x[0]));
+            }
+            _ => return Err(Trap::UnknownSyscall(nr)),
+        }
+        Ok(())
+    }
+
+    pub fn step(&mut self) -> Result<(), Trap> {
+        let insn = self.read32(self.pc)?;
+        let pc = self.pc;
+        let mut next = pc + 4;
+        self.steps += 1;
+        let rd = insn & 31;
+        let rn = (insn >> 5) & 31;
+        match insn {
+            0xD503201F => {} // NOP
+            0xD65F03C0 => return Err(Trap::Exit(self.x[0])), // RET
+            _ if insn & 0xFFE0001F == 0xD4000001 => {
+                self.syscall()?; // SVC #0
+            }
+            _ if insn & 0x7F800000 == 0x52800000 => {
+                // MOVZ (32/64)
+                let sf = insn >> 31;
+                let hw = (insn >> 21) & 3;
+                let imm = ((insn >> 5) & 0xFFFF) as u64;
+                let v = imm << (hw * 16);
+                self.set_reg(rd, if sf == 1 { v } else { v & 0xFFFF_FFFF });
+            }
+            _ if insn & 0x7F800000 == 0x72800000 => {
+                // MOVK
+                let hw = (insn >> 21) & 3;
+                let imm = ((insn >> 5) & 0xFFFF) as u64;
+                let cur = self.reg(rd);
+                let mask = !(0xFFFFu64 << (hw * 16));
+                self.set_reg(rd, (cur & mask) | (imm << (hw * 16)));
+            }
+            _ if matches!(insn >> 24, 0x91 | 0x11 | 0xD1 | 0x51 | 0xB1 | 0x31 | 0xF1 | 0x71) => {
+                // ADD/SUB imm (+varian S yang set flag), 32/64-bit
+                let top = insn >> 24;
+                let is_sub = matches!(top, 0xD1 | 0x51 | 0xF1 | 0x71);
+                let set_flags = matches!(top, 0xB1 | 0x31 | 0xF1 | 0x71);
+                let imm = ((insn >> 10) & 0xFFF) as u64;
+                let shift = (insn >> 22) & 3;
+                let imm = if shift == 1 { imm << 12 } else { imm };
+                let a = if rn == 31 && !set_flags { self.sp } else { self.reg(rn) };
+                let v = if is_sub { a.wrapping_sub(imm) } else { a.wrapping_add(imm) };
+                if set_flags {
+                    self.set_flags(v, a, imm, is_sub);
+                }
+                if rd == 31 && !set_flags {
+                    self.sp = v;
+                } else {
+                    self.set_reg(rd, v);
+                }
+            }
+            _ if insn & 0x7F200000 == 0x0B000000 => {
+                // ADD reg
+                let rm = (insn >> 16) & 31;
+                let v = self.reg(rn).wrapping_add(self.reg(rm));
+                self.set_reg(rd, v);
+            }
+            _ if insn & 0x7F200000 == 0x4B000000 => {
+                // SUB reg
+                let rm = (insn >> 16) & 31;
+                let v = self.reg(rn).wrapping_sub(self.reg(rm));
+                self.set_reg(rd, v);
+            }
+            _ if insn & 0xFFC00000 == 0xF9400000 => {
+                // LDR x, [xn, #imm]
+                let imm = (((insn >> 10) & 0xFFF) as u64) * 8;
+                let addr = self.reg(rn).wrapping_add(imm);
+                let v = self.read64(addr)?;
+                self.set_reg(rd, v);
+            }
+            _ if insn & 0xFFC00000 == 0xF9000000 => {
+                // STR x, [xn, #imm]
+                let imm = (((insn >> 10) & 0xFFF) as u64) * 8;
+                let addr = self.reg(rn).wrapping_add(imm);
+                let v = self.reg(rd);
+                self.write64(addr, v)?;
+            }
+            _ if insn & 0xFFC00000 == 0x39400000 => {
+                // LDRB w, [xn, #imm]
+                let imm = ((insn >> 10) & 0xFFF) as u64;
+                let addr = self.reg(rn).wrapping_add(imm);
+                if addr as usize >= GUEST_RAM {
+                    return Err(Trap::BadMemory(addr));
+                }
+                self.set_reg(rd, self.mem[addr as usize] as u64);
+            }
+            _ if insn & 0xFFC00000 == 0x39000000 => {
+                // STRB w, [xn, #imm]
+                let imm = ((insn >> 10) & 0xFFF) as u64;
+                let addr = self.reg(rn).wrapping_add(imm);
+                if addr as usize >= GUEST_RAM {
+                    return Err(Trap::BadMemory(addr));
+                }
+                self.mem[addr as usize] = self.reg(rd) as u8;
+            }
+            _ if insn & 0x7C000000 == 0x14000000 => {
+                // B / BL
+                let mut off = (insn & 0x03FF_FFFF) as i64;
+                if off & 0x0200_0000 != 0 {
+                    off -= 0x0400_0000;
+                }
+                if insn >> 31 == 1 {
+                    self.x[30] = pc + 4;
+                }
+                next = (pc as i64 + off * 4) as u64;
+            }
+            _ if insn & 0xFF000010 == 0x54000000 => {
+                // B.cond
+                let mut off = ((insn >> 5) & 0x7FFFF) as i64;
+                if off & 0x40000 != 0 {
+                    off -= 0x80000;
+                }
+                if self.cond(insn & 0xF) {
+                    next = (pc as i64 + off * 4) as u64;
+                }
+            }
+            _ if insn & 0x7E000000 == 0x34000000 => {
+                // CBZ/CBNZ
+                let mut off = ((insn >> 5) & 0x7FFFF) as i64;
+                if off & 0x40000 != 0 {
+                    off -= 0x80000;
+                }
+                let is_zero = self.reg(rd) == 0;
+                let take = if (insn >> 24) & 1 == 1 { !is_zero } else { is_zero };
+                if take {
+                    next = (pc as i64 + off * 4) as u64;
+                }
+            }
+            _ => return Err(Trap::UnknownInstruction(insn, pc)),
+        }
+        self.pc = next;
+        Ok(())
+    }
+
+    pub fn run(&mut self, max_steps: u64) -> Trap {
+        loop {
+            if self.steps >= max_steps {
+                return Trap::StepLimit;
+            }
+            match self.step() {
+                Ok(()) => {}
+                Err(t) => return t,
+            }
+        }
+    }
+}
+
+// ---- Encoder kecil untuk program demo (assembler mini) ----
+pub fn movz(rd: u32, imm: u16, hw: u32) -> u32 {
+    0xD2800000 | (hw << 21) | ((imm as u32) << 5) | rd
+}
+pub fn movk(rd: u32, imm: u16, hw: u32) -> u32 {
+    0xF2800000 | (hw << 21) | ((imm as u32) << 5) | rd
+}
+pub fn add_imm(rd: u32, rn: u32, imm: u32) -> u32 {
+    0x91000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd
+}
+pub fn sub_imm(rd: u32, rn: u32, imm: u32) -> u32 {
+    // SUB imm 64-bit: sf=1 op=1 S=0 -> 0xD1000000
+    0xD1000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd
+}
+pub fn subs_imm(rd: u32, rn: u32, imm: u32) -> u32 {
+    // SUBS imm 64-bit: 0xF1000000 (CMP bila rd=31)
+    0xF1000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd
+}
+pub fn add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B000000 | (rm << 16) | (rn << 5) | rd
+}
+pub fn svc0() -> u32 {
+    0xD4000001
+}
+pub fn b_cond(cond: u32, offset_insns: i32) -> u32 {
+    0x54000000 | (((offset_insns as u32) & 0x7FFFF) << 5) | cond
+}
+pub fn b(offset_insns: i32) -> u32 {
+    0x14000000 | ((offset_insns as u32) & 0x03FF_FFFF)
+}
+
+/// Program demo: cetak pesan lewat syscall write, hitung 1+2+...+100 di loop
+/// ARM64 asli, simpan hasil ke memori, exit dengan kode hasil/50 = 101.
+pub fn demo_program() -> (Vec<u8>, Vec<u8>) {
+    let msg = b"Halo kak! Ini kode ARM64 asli jalan di interpreter Rust+WASM.\nSyscall write diterjemahkan ke host, tanpa Android utuh.\n";
+    let mut code: Vec<u32> = Vec::new();
+    // x0 = 1 (stdout), x1 = DATA_BASE, x2 = len, x8 = 64 (write), svc
+    code.push(movz(0, 1, 0));
+    code.push(movz(1, DATA_BASE as u16, 0));
+    code.push(movz(2, msg.len() as u16, 0));
+    code.push(movz(8, 64, 0));
+    code.push(svc0());
+    // x9 = 0 (total), x10 = 1 (i), x11 = 101 (batas)
+    code.push(movz(9, 0, 0));
+    code.push(movz(10, 1, 0));
+    code.push(movz(11, 101, 0));
+    // loop: x9 += x10; x10 += 1; cmp x10, x11 -> pakai subs dengan reg? pakai cmp imm 101
+    let loop_start = code.len();
+    code.push(add_reg(9, 9, 10));
+    code.push(add_imm(10, 10, 1));
+    code.push(subs_imm(31, 10, 101)); // cmp x10, #101
+    let bpos = code.len();
+    code.push(b_cond(1, (loop_start as i32) - (bpos as i32))); // b.ne loop
+    // simpan total ke DATA_BASE+0x100: x12 = DATA_BASE+256, str x9, [x12]
+    code.push(movz(12, (DATA_BASE + 256) as u16, 0));
+    code.push(0xF9000000 | (12 << 5) | 9); // str x9, [x12, #0]
+    // x0 = 101 (kode exit bukti loop selesai), x8 = 93, svc
+    code.push(movz(0, 101, 0));
+    code.push(movz(8, 93, 0));
+    code.push(svc0());
+
+    let mut bytes = Vec::new();
+    for insn in code {
+        bytes.extend_from_slice(&insn.to_le_bytes());
+    }
+    (bytes, msg.to_vec())
+}
+
+pub fn run_demo() -> (String, u64, u64, Vec<String>) {
+    let (code, msg) = demo_program();
+    let mut cpu = Cpu::new();
+    cpu.load(CODE_BASE, &code).unwrap();
+    cpu.load(DATA_BASE, &msg).unwrap();
+    let trap = cpu.run(1_000_000);
+    let exit = match trap {
+        Trap::Exit(c) => c,
+        _ => u64::MAX,
+    };
+    let total = cpu.read64(DATA_BASE + 256).unwrap_or(0);
+    let mut out = String::from_utf8_lossy(&cpu.output).into_owned();
+    out.push_str(&format!(
+        "Loop ARM64 selesai: 1+2+...+100 = {total}\nInstruksi dieksekusi: {}\nSyscall: {}\nExit code: {exit}\nRAM tamu: {} KB\n",
+        cpu.steps,
+        cpu.syscalls.join(", "),
+        GUEST_RAM / 1024
+    ));
+    (out, total, cpu.steps, cpu.syscalls)
+}
+
+// ---- Ekspor WASM (tanpa wasm-bindgen, biar kecil) ----
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use super::*;
+    static mut OUT: [u8; 4096] = [0; 4096];
+    static mut OUT_LEN: usize = 0;
+
+    #[no_mangle]
+    pub extern "C" fn run_demo_wasm() -> usize {
+        let (out, _, _, _) = run_demo();
+        let bytes = out.as_bytes();
+        let n = bytes.len().min(4096);
+        unsafe {
+            OUT[..n].copy_from_slice(&bytes[..n]);
+            OUT_LEN = n;
+        }
+        n
+    }
+    #[no_mangle]
+    pub extern "C" fn out_ptr() -> *const u8 {
+        unsafe { core::ptr::addr_of!(OUT) as *const u8 }
+    }
+    #[no_mangle]
+    pub extern "C" fn guest_ram_kb() -> usize {
+        GUEST_RAM / 1024
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_works() {
+        let (out, total, steps, syscalls) = run_demo();
+        assert_eq!(total, 5050);
+        assert!(out.contains("Halo kak"));
+        assert!(steps > 300);
+        assert_eq!(syscalls.len(), 2);
+    }
+
+
+    #[test]
+    fn apk_parser() {
+        // ZIP sintetis: satu entri AndroidManifest.xml, metode stored
+        let name = b"AndroidManifest.xml";
+        let data = b"manifest";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&[0u8; 26]);
+        // perbaiki field local header: nama di offset 30
+        zip[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        let cd_off = zip.len();
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&[0u8; 42]);
+        let cd = zip.len() - 46;
+        zip[cd + 24..cd + 28].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        zip[cd + 28..cd + 30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 18]);
+        let eocd = zip.len() - 22;
+        zip[eocd + 10..eocd + 12].copy_from_slice(&1u16.to_le_bytes());
+        zip[eocd + 16..eocd + 20].copy_from_slice(&(cd_off as u32).to_le_bytes());
+        let info = parse_apk(&zip).unwrap();
+        assert!(info.has_manifest);
+        assert_eq!(info.entries.len(), 1);
+    }
+
+
+    #[test]
+    fn elf_loader() {
+        // ELF64 ARM64 sintetis: satu PT_LOAD berisi kode demo di vaddr 0x1000
+        let (code, _msg) = demo_program();
+        let mut elf = vec![0u8; 64 + 56];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let p = 64;
+        elf[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&120u64.to_le_bytes());
+        elf[p + 16..p + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[p + 32..p + 40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        elf.extend_from_slice(&code);
+        let mut cpu = Cpu::new();
+        let info = load_elf(&mut cpu, &elf).unwrap();
+        assert_eq!(info.segments, 1);
+        assert_eq!(cpu.pc, CODE_BASE);
+    }
+
+    #[test]
+    fn sub_and_cmp() {
+        let mut cpu = Cpu::new();
+        let code = [
+            movz(0, 10, 0),
+            sub_imm(0, 0, 3),
+            subs_imm(31, 0, 7),
+            b_cond(0, 2), // b.eq +2
+            movz(0, 999, 0),
+            movz(8, 93, 0),
+            svc0(),
+        ];
+        let mut bytes = Vec::new();
+        for i in code {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        cpu.load(CODE_BASE, &bytes).unwrap();
+        assert_eq!(cpu.run(1000), Trap::Exit(7));
+    }
+}
+
+// ---- Parser APK (ZIP) tanpa dependensi: fondasi installer aplikasi ----
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApkInfo {
+    pub entries: Vec<String>,
+    pub has_manifest: bool,
+    pub has_dex: bool,
+    pub native_libs: Vec<String>,
+    pub total_uncompressed: u64,
+}
+
+pub fn parse_apk(data: &[u8]) -> Result<ApkInfo, String> {
+    // Cari End Of Central Directory (signature PK\x05\x06) dari belakang.
+    if data.len() < 22 {
+        return Err("file terlalu kecil, bukan APK/ZIP".into());
+    }
+    let mut eocd = None;
+    for i in (0..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or("EOCD ZIP tidak ditemukan, bukan APK valid")?;
+    let count = u16::from_le_bytes(data[eocd + 10..eocd + 12].try_into().unwrap()) as usize;
+    let cd_off = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut entries = Vec::new();
+    let mut native_libs = Vec::new();
+    let mut total: u64 = 0;
+    let mut p = cd_off;
+    for _ in 0..count {
+        if p + 46 > data.len() || &data[p..p + 4] != b"PK\x01\x02" {
+            return Err("central directory ZIP rusak".into());
+        }
+        let uncomp = u32::from_le_bytes(data[p + 24..p + 28].try_into().unwrap()) as u64;
+        let name_len = u16::from_le_bytes(data[p + 28..p + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(data[p + 30..p + 32].try_into().unwrap()) as usize;
+        let comment_len = u16::from_le_bytes(data[p + 32..p + 34].try_into().unwrap()) as usize;
+        if p + 46 + name_len > data.len() {
+            return Err("nama entri ZIP rusak".into());
+        }
+        let name = String::from_utf8_lossy(&data[p + 46..p + 46 + name_len]).into_owned();
+        if name.starts_with("lib/") && name.ends_with(".so") {
+            native_libs.push(name.clone());
+        }
+        total += uncomp;
+        entries.push(name);
+        p += 46 + name_len + extra_len + comment_len;
+    }
+    let has_manifest = entries.iter().any(|e| e == "AndroidManifest.xml");
+    let has_dex = entries.iter().any(|e| e.starts_with("classes") && e.ends_with(".dex"));
+    if !has_manifest {
+        return Err("AndroidManifest.xml tidak ada, ini bukan APK".into());
+    }
+    Ok(ApkInfo { entries, has_manifest, has_dex, native_libs, total_uncompressed: total })
+}
+
+pub fn apk_report(data: &[u8]) -> String {
+    match parse_apk(data) {
+        Ok(info) => format!(
+            "APK valid terpasang (tahap parser installer).\nEntri: {}\nAndroidManifest.xml: ada\nclasses.dex: {}\nLibrary native ARM: {}\nUkuran terpasang: {} KB\nCatatan: menjalankan aplikasinya butuh ART/Binder, itu tahap berikutnya di roadmap.\n",
+            info.entries.len(),
+            if info.has_dex { "ada" } else { "tidak ada" },
+            if info.native_libs.is_empty() { "tidak ada".to_string() } else { info.native_libs.join(", ") },
+            info.total_uncompressed / 1024
+        ),
+        Err(e) => format!("Gagal pasang APK: {e}\n"),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_apk {
+    use super::*;
+    static mut APK_BUF: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
+    static mut APK_OUT: [u8; 4096] = [0; 4096];
+
+    #[no_mangle]
+    pub extern "C" fn apk_buf_ptr() -> *mut u8 {
+        core::ptr::addr_of_mut!(APK_BUF) as *mut u8
+    }
+    #[no_mangle]
+    pub extern "C" fn apk_buf_cap() -> usize {
+        8 * 1024 * 1024
+    }
+    #[no_mangle]
+    pub extern "C" fn install_apk(len: usize) -> usize {
+        let data = unsafe { &APK_BUF[..len.min(8 * 1024 * 1024)] };
+        let report = apk_report(data);
+        let bytes = report.as_bytes();
+        let n = bytes.len().min(4096);
+        unsafe { APK_OUT[..n].copy_from_slice(&bytes[..n]) };
+        n
+    }
+    #[no_mangle]
+    pub extern "C" fn apk_out_ptr() -> *const u8 {
+        core::ptr::addr_of!(APK_OUT) as *const u8
+    }
+}
+
+// ---- Loader ELF64 ARM64: tahap berikutnya biar binary native bisa jalan ----
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElfInfo {
+    pub entry: u64,
+    pub segments: usize,
+    pub machine: u16,
+}
+
+pub fn load_elf(cpu: &mut Cpu, data: &[u8]) -> Result<ElfInfo, String> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+        return Err("bukan file ELF".into());
+    }
+    if data[4] != 2 {
+        return Err("bukan ELF 64-bit".into());
+    }
+    let machine = u16::from_le_bytes(data[18..20].try_into().unwrap());
+    if machine != 183 {
+        return Err(format!("mesin ELF {machine}, bukan ARM64 (183)"));
+    }
+    let entry = u64::from_le_bytes(data[24..32].try_into().unwrap());
+    let phoff = u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(data[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(data[56..58].try_into().unwrap()) as usize;
+    let mut segments = 0;
+    for i in 0..phnum {
+        let p = phoff + i * phentsize;
+        if p + 56 > data.len() {
+            return Err("program header ELF rusak".into());
+        }
+        let p_type = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+        if p_type != 1 {
+            continue; // hanya PT_LOAD
+        }
+        let offset = u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap()) as usize;
+        let vaddr = u64::from_le_bytes(data[p + 16..p + 24].try_into().unwrap());
+        let filesz = u64::from_le_bytes(data[p + 32..p + 40].try_into().unwrap()) as usize;
+        let memsz = u64::from_le_bytes(data[p + 40..p + 48].try_into().unwrap()) as usize;
+        if offset + filesz > data.len() {
+            return Err("segmen ELF melewati file".into());
+        }
+        // Petakan vaddr ke RAM tamu: ambil 16 bit bawah biar muat 64 KB.
+        let guest = vaddr & 0xFFFF;
+        if guest as usize + memsz > GUEST_RAM {
+            return Err("segmen ELF tidak muat di RAM tamu 64 KB".into());
+        }
+        cpu.load(guest, &data[offset..offset + filesz]).map_err(|_| "gagal memuat segmen")?;
+        segments += 1;
+    }
+    cpu.pc = entry & 0xFFFF;
+    Ok(ElfInfo { entry, segments, machine })
+}
