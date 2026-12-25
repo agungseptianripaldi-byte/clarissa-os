@@ -586,6 +586,23 @@ mod tests {
         assert_eq!(run_dex_method(&code).unwrap(), Some(16));
     }
 
+
+    #[test]
+    fn notifikasi_dan_provider() {
+        let mut nm = NotificationManager::new();
+        let id = nm.notify("Clarissa OS", "Aplikasi terpasang");
+        assert_eq!(nm.active.len(), 1);
+        nm.cancel(id);
+        assert!(nm.active.is_empty());
+        let mut cp = ContentProvider::new("com.clarissa.catatan");
+        let mut row = IntentMap::new();
+        row.insert("judul".to_string(), "halo".to_string());
+        let uri = cp.insert(row);
+        assert_eq!(uri, "content://com.clarissa.catatan/1");
+        assert_eq!(cp.query()[0]["judul"], "halo");
+        assert!(cp.delete(0));
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -1515,4 +1532,36 @@ impl ActivityManager {
         Some(act.name)
     }
     pub fn top(&self) -> Option<&str> { self.stack.last().map(|a| a.name.as_str()) }
+}
+
+// ---- NotificationManager + ContentProvider mini ----
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notification { pub id: u32, pub title: String, pub text: String }
+
+pub struct NotificationManager { pub active: Vec<Notification>, next_id: u32 }
+impl NotificationManager {
+    pub fn new() -> Self { NotificationManager { active: Vec::new(), next_id: 1 } }
+    pub fn notify(&mut self, title: &str, text: &str) -> u32 {
+        let id = self.next_id; self.next_id += 1;
+        self.active.push(Notification { id, title: title.into(), text: text.into() });
+        id
+    }
+    pub fn cancel(&mut self, id: u32) { self.active.retain(|n| n.id != id); }
+    pub fn cancel_all(&mut self) { self.active.clear(); }
+}
+
+pub struct ContentProvider {
+    pub authority: String,
+    rows: Vec<IntentMap<String, String>>,
+}
+impl ContentProvider {
+    pub fn new(authority: &str) -> Self { ContentProvider { authority: authority.into(), rows: Vec::new() } }
+    pub fn insert(&mut self, row: IntentMap<String, String>) -> String {
+        self.rows.push(row);
+        format!("content://{}/{}", self.authority, self.rows.len())
+    }
+    pub fn query(&self) -> &[IntentMap<String, String>] { &self.rows }
+    pub fn delete(&mut self, index: usize) -> bool {
+        if index < self.rows.len() { self.rows.remove(index); true } else { false }
+    }
 }
