@@ -23,7 +23,7 @@ button.run{background:#2e7d4f;color:#fff;border:0;border-radius:10px;padding:11p
 .nav{display:flex;justify-content:center;gap:44px;padding:10px;background:#0007;font-size:16px}
 </style></head><body>
 <h1>Clarissa OS</h1>
-<div class="sub">Interpreter ARM64 ditulis Rust, dikompilasi WebAssembly (32 KB), syscall Linux diterjemahkan ke host. Fondasi arsitektur kayak Mungil, bukan Android utuh: belum bisa APK, ART, atau Binder.</div>
+<div class="sub">Interpreter ARM64 ditulis Rust, dikompilasi WebAssembly (32 KB), syscall Linux diterjemahkan ke host. Fondasi arsitektur kayak Mungil, bukan Android utuh: APK parser, runtime DEX mini, dan Binder mini sudah ada; ART penuh belum.</div>
 <div class="phone">
   <div class="status"><span id="jam">--:--</span><span>Clarissa OS · 3 MB RAM</span><span>4G ▰▰▰▱</span></div>
   <div class="screen" id="screen"></div>
@@ -101,7 +101,7 @@ function pengaturan(){
   <div class="kv"><span>CPU tamu</span><b>ARM64 interpreter</b></div>
   <div class="kv"><span>Mesin</span><b>Rust → WebAssembly</b></div>
   <div class="kv"><span>Syscall</span><b>write, getpid, exit</b></div>
-  <div class="kv"><span>APK / ART / Binder</span><b>belum ada</b></div>`);
+  <div class="kv"><span>APK / DEX / Binder mini</span><b>ada</b></div>`);
 }
 
 function pasang(){
@@ -128,14 +128,25 @@ function pasang(){
   };
 }
 function playstore(){
-  win('Play Store',`<p style="font-size:14px;line-height:1.6">Target akhir proyek ini. Jujurnya, Play Store resmi butuh Google Mobile Services dan sertifikasi Google, tidak bisa ditiru bebas. Jalur realistisnya:</p>
-  <div class="kv"><span>1. Interpreter ARM64 + syscall</span><b>selesai</b></div>
-  <div class="kv"><span>2. Parser + installer APK</span><b>selesai</b></div>
-  <div class="kv"><span>3. Loader ELF + linker dinamis</span><b>berikutnya</b></div>
-  <div class="kv"><span>4. Runtime DEX (ART mini)</span><b>belum</b></div>
-  <div class="kv"><span>5. Binder + framework Android</span><b>belum</b></div>
-  <div class="kv"><span>6. Toko aplikasi sendiri</span><b>belum</b></div>
-  <p style="color:#9fb0bd;font-size:13px">Sambil jalan, APK dari luar bisa dipasang lewat menu Pasang APK.</p>`);
+  const katalog=[
+    {name:'Game Ular',desc:'Game bawaan, bisa langsung dimainkan',size:'12 KB',fn:'game'},
+    {name:'Kalkulator Pro',desc:'Hitung cepat ala Clarissa',size:'4 KB',fn:'kalkulator'},
+    {name:'Catatan Awan',desc:'Catatan kesimpan otomatis',size:'3 KB',fn:'catatan'},
+    {name:'Musik Clarissa',desc:'Nada dibuat langsung Web Audio',size:'5 KB',fn:'musik'},
+  ];
+  const terpasang=JSON.parse(localStorage.getItem('clarissa_apps')||'[]').map(a=>a.name);
+  win('Clarissa Store',`<p style="font-size:14px;line-height:1.6">Toko aplikasi Clarissa OS sendiri. Play Store resmi Google butuh GMS dan sertifikasi, jadi ini katalog kita: pasang, lalu buka dari Aplikasi Saya.</p>`+
+  katalog.map((a,i)=>`<div class="folder"><span><b>${a.name}</b><br><span style="color:#9fb0bd">${a.desc} · ${a.size}</span></span>
+  ${terpasang.includes(a.name)?`<button class="back" onclick="${a.fn}()">Buka</button>`:`<button class="back" onclick="pasangDariToko(${i})">Pasang</button>`}</div>`).join('')+
+  `<p style="color:#9fb0bd;font-size:13px">APK dari luar tetap bisa lewat menu Pasang APK.</p>`);
+  window.katalogToko=katalog;
+  window.pasangDariToko=i=>{
+    const a=katalogToko[i];
+    const apps=JSON.parse(localStorage.getItem('clarissa_apps')||'[]');
+    apps.push({name:a.name,size:parseInt(a.size)*1024,at:new Date().toISOString(),dari:'Clarissa Store'});
+    localStorage.setItem('clarissa_apps',JSON.stringify(apps));
+    playstore();
+  };
 }
 
 function aplikasiSaya(){

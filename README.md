@@ -16,6 +16,7 @@ ke WebAssembly. Bukan emulator full-system, bukan cloud phone.
 - Kulit Android 11 di browser: Berkas, Terminal, Task Manager, Pengaturan,
   Pasang APK (pilih file .apk, maks 8 MB), Play Store (roadmap)
 - RAM tamu interpreter 64 KB
+- Binder mini: Parcel (marshalling i32/i64/string/bytes + interface token), ServiceManager (handle + transact + ping/descriptor), PackageManager di atas Binder (pasang/daftar/cek paket) — 11 tes lolos
 
 ## Target: sampai bisa Play Store dan install aplikasi
 Jujur soal jalurnya:
@@ -24,8 +25,8 @@ Jujur soal jalurnya:
 2. ✅ Parser + installer APK
 3. 🔄 Loader ELF64 ARM64 selesai (PT_LOAD, entry point); linker dinamis berikutnya
 4. 🔄 Runtime DEX mini: parser header classes.dex + interpreter bytecode mini selesai (const, move, add/sub/mul-int, if-eq/if-ne, goto, return; loop 1..100 = 5050 teruji); invoke-static + move-result selesai (method kuadrat(71)=5041 teruji), string pool + class_defs DEX terbaca; framework Android berikutnya
-5. 🔄 Framework mini: Activity lifecycle (onCreate sampai onDestroy) + TextView + render teks selesai; Binder dan SurfaceFlinger berikutnya
-6. ⏳ Toko aplikasi sendiri (katalog APK, unduh, pasang, perbarui)
+5. 🔄 Framework mini: Activity lifecycle (onCreate sampai onDestroy) + TextView + render teks selesai; Binder mini + PackageManager selesai; Intent dan SurfaceFlinger berikutnya
+6. 🔄 Toko aplikasi sendiri: Clarissa Store katalog+pasang+buka selesai di kulit browser; unduh APK dari server berikutnya
 7. ⚠️ Play Store resmi Google butuh Google Mobile Services + sertifikasi
    Google. Itu tidak bisa ditiru secara bebas/ilegal. Target realistisnya
    toko aplikasi sendiri yang kompatibel APK, plus sideload APK dari luar.

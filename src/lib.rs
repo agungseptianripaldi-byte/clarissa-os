@@ -564,6 +564,28 @@ mod tests {
         assert!(out.contains("Halo dari Clarissa OS"));
     }
 
+
+
+
+    #[test]
+    fn intent_activity_manager() {
+        let mut am = ActivityManager::new();
+        am.start_activity(&ClarissaIntent::new("android.intent.action.MAIN").to("MainActivity")).unwrap();
+        am.start_activity(&ClarissaIntent::new("android.intent.action.VIEW").to("DetailActivity").put_extra("id","42")).unwrap();
+        assert_eq!(am.top(), Some("DetailActivity"));
+        assert_eq!(am.finish().as_deref(), Some("DetailActivity"));
+        assert_eq!(am.top(), Some("MainActivity"));
+    }
+
+
+    #[test]
+    fn dex_opcodes_baru() {
+        // const/16 v0,100 ; const/16 v1,7 ; div-int v2,v0,v1 ; rem-int v3,v0,v1 ;
+        // add-int v4,v2,v3 ; return v4  => 14+2=16
+        let code: Vec<u16> = vec![0x0013,100, 0x0113,7, 0x0293,0x0100, 0x0394,0x0100, 0x0490,0x0302, 0x040F];
+        assert_eq!(run_dex_method(&code).unwrap(), Some(16));
+    }
+
     #[test]
     fn sub_and_cmp() {
         let mut cpu = Cpu::new();
@@ -796,13 +818,18 @@ pub fn run_dex_method(code: &[u16]) -> Result<Option<i32>, String> {
                 regs[a] = ((hi << 16) | lo) as i32;
                 pc += 3;
             }
-            0x90 | 0x91 | 0x92 => {                              // add/sub/mul-int
+            0x90..=0x97 => {                              // add/sub/mul/div/rem/and/or/xor-int
                 let c = *code.get(pc + 1).ok_or("aritmetika terpotong")?;
                 let (rb, rc) = ((c & 0xFF) as usize, (c >> 8) as usize);
                 regs[a] = match op {
                     0x90 => regs[rb].wrapping_add(regs[rc]),
                     0x91 => regs[rb].wrapping_sub(regs[rc]),
-                    _ => regs[rb].wrapping_mul(regs[rc]),
+                    0x92 => regs[rb].wrapping_mul(regs[rc]),
+                    0x93 => if regs[rc]==0 { return Err("pembagian nol DEX".into()) } else { regs[rb]/regs[rc] },
+                    0x94 => if regs[rc]==0 { return Err("pembagian nol DEX".into()) } else { regs[rb]%regs[rc] },
+                    0x95 => regs[rb] & regs[rc],
+                    0x96 => regs[rb] | regs[rc],
+                    _ => regs[rb] ^ regs[rc],
                 };
                 pc += 2;
             }
@@ -813,10 +840,10 @@ pub fn run_dex_method(code: &[u16]) -> Result<Option<i32>, String> {
                 regs[a] = regs[rb].wrapping_add(lit);
                 pc += 2;
             }
-            0x32 | 0x33 => {                                     // if-eq / if-ne
+            0x32..=0x37 => {                                     // if-eq/ne/lt/ge/gt/le
                 let off = *code.get(pc + 1).ok_or("if terpotong")? as i16 as i32;
-                let eq = regs[a] == regs[b];
-                if (op == 0x32) == eq {
+                let take = match op { 0x32=>regs[a]==regs[b], 0x33=>regs[a]!=regs[b], 0x34=>regs[a]<regs[b], 0x35=>regs[a]>=regs[b], 0x36=>regs[a]>regs[b], _=>regs[a]<=regs[b] };
+                if take {
                     pc = (pc as i32 + off) as usize;
                 } else {
                     pc += 2;
@@ -1082,4 +1109,410 @@ pub fn demo_activity() -> String {
     out.push_str(&act.log.join("\n"));
     out.push('\n');
     out
+}
+
+// ---- Binder mini: IPC aplikasi <-> layanan sistem (fondasi Android) ----
+// Di Android asli, aplikasi tidak memanggil PackageManager/ActivityManager
+// secara langsung: mereka mengirim Parcel lewat Binder ke proses system_server.
+// Versi mini ini meniru bentuknya persis secukupnya buat Clarissa: Parcel
+// (marshalling), ServiceManager (daftar layanan + handle), transact(code),
+// dan interface token yang dicek di awal tiap transaksi. Semua satu proses
+// dan tanpa dependensi, jadi tetap ringan; batas proses/keamanan kernel
+// Binder asli belum ditiru.
+use std::collections::BTreeMap;
+
+pub const BINDER_CONTEXT_MANAGER_HANDLE: u32 = 0;
+/// Kode transaksi khusus Binder untuk menanyakan descriptor antarmuka.
+pub const INTERFACE_TRANSACTION: u32 = 0x5f4e_5446; // '_NTF'
+/// Kode transaksi khusus Binder untuk ping.
+pub const PING_TRANSACTION: u32 = 0x5f50_4e47; // '_PNG'
+
+/// Parcel: buffer marshalling ala android.os.Parcel. Semua nilai ditulis
+/// little-endian dan disejajarkan ke batas 4 byte.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Parcel {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Parcel {
+    pub fn new() -> Self {
+        Parcel { data: Vec::new(), pos: 0 }
+    }
+    pub fn from_bytes(data: Vec<u8>) -> Self {
+        Parcel { data, pos: 0 }
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+    pub fn data_size(&self) -> usize {
+        self.data.len()
+    }
+    pub fn data_position(&self) -> usize {
+        self.pos
+    }
+    pub fn set_data_position(&mut self, pos: usize) {
+        self.pos = pos.min(self.data.len());
+    }
+    fn pad4(&mut self) {
+        while self.data.len() % 4 != 0 {
+            self.data.push(0);
+        }
+    }
+    fn skip_pad4(&mut self) {
+        self.pos = (self.pos + 3) & !3;
+    }
+    pub fn write_i32(&mut self, v: i32) {
+        self.data.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn read_i32(&mut self) -> Result<i32, String> {
+        if self.pos + 4 > self.data.len() {
+            return Err("Parcel habis saat membaca i32".into());
+        }
+        let v = i32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(v)
+    }
+    pub fn write_i64(&mut self, v: i64) {
+        // Android menyejajarkan i64 ke 8 byte di Parcel 64-bit.
+        while self.data.len() % 8 != 0 {
+            self.data.push(0);
+        }
+        self.data.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn read_i64(&mut self) -> Result<i64, String> {
+        self.pos = (self.pos + 7) & !7;
+        if self.pos + 8 > self.data.len() {
+            return Err("Parcel habis saat membaca i64".into());
+        }
+        let v = i64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_i32(if v { 1 } else { 0 });
+    }
+    pub fn read_bool(&mut self) -> Result<bool, String> {
+        Ok(self.read_i32()? != 0)
+    }
+    pub fn write_string(&mut self, s: &str) {
+        self.write_i32(s.len() as i32);
+        self.data.extend_from_slice(s.as_bytes());
+        self.pad4();
+    }
+    pub fn read_string(&mut self) -> Result<String, String> {
+        let len = self.read_i32()?;
+        if len < 0 {
+            return Err("panjang string Parcel negatif".into());
+        }
+        let len = len as usize;
+        if self.pos + len > self.data.len() {
+            return Err("string Parcel terpotong".into());
+        }
+        let s = String::from_utf8_lossy(&self.data[self.pos..self.pos + len]).into_owned();
+        self.pos += len;
+        self.skip_pad4();
+        Ok(s)
+    }
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_i32(bytes.len() as i32);
+        self.data.extend_from_slice(bytes);
+        self.pad4();
+    }
+    pub fn read_bytes(&mut self) -> Result<Vec<u8>, String> {
+        let len = self.read_i32()?;
+        if len < 0 {
+            return Err("panjang byte Parcel negatif".into());
+        }
+        let len = len as usize;
+        if self.pos + len > self.data.len() {
+            return Err("byte Parcel terpotong".into());
+        }
+        let out = self.data[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        self.skip_pad4();
+        Ok(out)
+    }
+    /// Token antarmuka wajib di awal Parcel, persis writeInterfaceToken Android.
+    pub fn write_interface_token(&mut self, descriptor: &str) {
+        self.write_string(descriptor);
+    }
+    pub fn enforce_interface(&mut self, descriptor: &str) -> Result<(), String> {
+        let token = self.read_string()?;
+        if token != descriptor {
+            return Err(format!("interface token salah: {token}, harusnya {descriptor}"));
+        }
+        Ok(())
+    }
+}
+
+/// Layanan sistem yang bisa dipanggil lewat Binder.
+pub trait BinderService {
+    fn descriptor(&self) -> &'static str;
+    fn on_transact(&mut self, code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<(), String>;
+}
+
+/// ServiceManager + driver Binder mini: layanan didaftarkan dengan nama,
+/// klien memegang handle (u32) lalu transact dengan kode + Parcel.
+pub struct BinderDriver {
+    services: BTreeMap<u32, Box<dyn BinderService>>,
+    names: BTreeMap<String, u32>,
+    next_handle: u32,
+}
+
+impl Default for BinderDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinderDriver {
+    pub fn new() -> Self {
+        BinderDriver { services: BTreeMap::new(), names: BTreeMap::new(), next_handle: 1 }
+    }
+    pub fn add_service(&mut self, name: &str, service: Box<dyn BinderService>) -> Result<u32, String> {
+        if self.names.contains_key(name) {
+            return Err(format!("layanan {name} sudah terdaftar"));
+        }
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.services.insert(handle, service);
+        self.names.insert(name.to_string(), handle);
+        Ok(handle)
+    }
+    pub fn get_service(&self, name: &str) -> Option<u32> {
+        self.names.get(name).copied()
+    }
+    pub fn list_services(&self) -> Vec<String> {
+        self.names.keys().cloned().collect()
+    }
+    pub fn transact(&mut self, handle: u32, code: u32, mut data: Parcel) -> Result<Parcel, String> {
+        let service = self
+            .services
+            .get_mut(&handle)
+            .ok_or_else(|| format!("handle Binder {handle} tidak dikenal"))?;
+        let mut reply = Parcel::new();
+        match code {
+            INTERFACE_TRANSACTION => {
+                reply.write_string(service.descriptor());
+                Ok(reply)
+            }
+            PING_TRANSACTION => {
+                reply.write_i32(1);
+                Ok(reply)
+            }
+            _ => {
+                service.on_transact(code, &mut data, &mut reply)?;
+                Ok(reply)
+            }
+        }
+    }
+    pub fn transact_by_name(&mut self, name: &str, code: u32, data: Parcel) -> Result<Parcel, String> {
+        let handle = self.get_service(name).ok_or_else(|| format!("layanan {name} tidak ditemukan"))?;
+        self.transact(handle, code, data)
+    }
+}
+
+// ---- PackageManager di atas Binder: jalur pasang/daftar aplikasi ----
+pub const PACKAGE_MANAGER_DESCRIPTOR: &str = "android.content.pm.IPackageManager";
+pub const PM_INSTALL_PACKAGE: u32 = 1;
+pub const PM_LIST_PACKAGES: u32 = 2;
+pub const PM_GET_PACKAGE: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub version_code: i32,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct PackageManagerService {
+    packages: BTreeMap<String, InstalledPackage>,
+}
+
+impl PackageManagerService {
+    pub fn new() -> Self {
+        PackageManagerService { packages: BTreeMap::new() }
+    }
+    pub fn installed(&self) -> Vec<InstalledPackage> {
+        self.packages.values().cloned().collect()
+    }
+}
+
+impl BinderService for PackageManagerService {
+    fn descriptor(&self) -> &'static str {
+        PACKAGE_MANAGER_DESCRIPTOR
+    }
+    fn on_transact(&mut self, code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<(), String> {
+        data.enforce_interface(PACKAGE_MANAGER_DESCRIPTOR)?;
+        match code {
+            PM_INSTALL_PACKAGE => {
+                let name = data.read_string()?;
+                let version_code = data.read_i32()?;
+                let size_bytes = data.read_i64()?;
+                if name.is_empty() {
+                    return Err("nama paket kosong".into());
+                }
+                let is_new = !self.packages.contains_key(&name);
+                self.packages.insert(
+                    name.clone(),
+                    InstalledPackage { name: name.clone(), version_code, size_bytes },
+                );
+                reply.write_bool(is_new);
+                reply.write_string(&name);
+                Ok(())
+            }
+            PM_LIST_PACKAGES => {
+                reply.write_i32(self.packages.len() as i32);
+                for pkg in self.packages.values() {
+                    reply.write_string(&pkg.name);
+                    reply.write_i32(pkg.version_code);
+                    reply.write_i64(pkg.size_bytes);
+                }
+                Ok(())
+            }
+            PM_GET_PACKAGE => {
+                let name = data.read_string()?;
+                match self.packages.get(&name) {
+                    Some(pkg) => {
+                        reply.write_bool(true);
+                        reply.write_i32(pkg.version_code);
+                        reply.write_i64(pkg.size_bytes);
+                    }
+                    None => reply.write_bool(false),
+                }
+                Ok(())
+            }
+            _ => Err(format!("kode transaksi PackageManager {code} tidak dikenal")),
+        }
+    }
+}
+
+/// System server mini: Binder + layanan bawaan yang sudah ada.
+pub fn system_server() -> BinderDriver {
+    let mut driver = BinderDriver::new();
+    let _ = driver.add_service("package", Box::new(PackageManagerService::new()));
+    driver
+}
+
+/// Demo ujung-ke-ujung: pasang paket lewat Binder, lalu daftar kembali.
+pub fn demo_binder() -> Result<String, String> {
+    let mut driver = system_server();
+    let handle = driver.get_service("package").ok_or("layanan package hilang")?;
+    let mut install = Parcel::new();
+    install.write_interface_token(PACKAGE_MANAGER_DESCRIPTOR);
+    install.write_string("com.contoh.halo");
+    install.write_i32(1);
+    install.write_i64(48 * 1024);
+    let mut reply = driver.transact(handle, PM_INSTALL_PACKAGE, install)?;
+    let is_new = reply.read_bool()?;
+    let name = reply.read_string()?;
+
+    let mut list = Parcel::new();
+    list.write_interface_token(PACKAGE_MANAGER_DESCRIPTOR);
+    let mut reply = driver.transact(handle, PM_LIST_PACKAGES, list)?;
+    let count = reply.read_i32()?;
+    let mut out = format!(
+        "Binder mini jalan. Layanan: {}.\nPasang {name} lewat transact: {}.\nPaket terpasang: {count}\n",
+        driver.list_services().join(", "),
+        if is_new { "baru" } else { "perbarui" }
+    );
+    for _ in 0..count {
+        let pkg = reply.read_string()?;
+        let version = reply.read_i32()?;
+        let size = reply.read_i64()?;
+        out.push_str(&format!("  {pkg} v{version} ({} KB)\n", size / 1024));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod binder_tests {
+    use super::*;
+
+    #[test]
+    fn parcel_roundtrip() {
+        let mut p = Parcel::new();
+        p.write_interface_token("android.test.IEcho");
+        p.write_i32(-42);
+        p.write_string("halo kak");
+        p.write_i64(9_000_000_000);
+        p.write_bytes(&[1, 2, 3, 4, 5]);
+        p.write_bool(true);
+        p.set_data_position(0);
+        p.enforce_interface("android.test.IEcho").unwrap();
+        assert_eq!(p.read_i32().unwrap(), -42);
+        assert_eq!(p.read_string().unwrap(), "halo kak");
+        assert_eq!(p.read_i64().unwrap(), 9_000_000_000);
+        assert_eq!(p.read_bytes().unwrap(), vec![1, 2, 3, 4, 5]);
+        assert!(p.read_bool().unwrap());
+        // Token yang salah harus ditolak.
+        let mut bad = Parcel::new();
+        bad.write_interface_token("android.test.ILain");
+        assert!(bad.enforce_interface("android.test.IEcho").is_err());
+    }
+
+    #[test]
+    fn binder_package_manager() {
+        let out = demo_binder().unwrap();
+        assert!(out.contains("com.contoh.halo"));
+        assert!(out.contains("Paket terpasang: 1"));
+
+        let mut driver = system_server();
+        let handle = driver.get_service("package").unwrap();
+        // Ping + descriptor lewat kode transaksi khusus Binder.
+        let mut reply = driver.transact(handle, PING_TRANSACTION, Parcel::new()).unwrap();
+        assert_eq!(reply.read_i32().unwrap(), 1);
+        let mut reply = driver.transact(handle, INTERFACE_TRANSACTION, Parcel::new()).unwrap();
+        assert_eq!(reply.read_string().unwrap(), PACKAGE_MANAGER_DESCRIPTOR);
+        // Paket yang belum terpasang: jawaban false, bukan error.
+        let mut get = Parcel::new();
+        get.write_interface_token(PACKAGE_MANAGER_DESCRIPTOR);
+        get.write_string("com.belum.ada");
+        let mut reply = driver.transact(handle, PM_GET_PACKAGE, get).unwrap();
+        assert!(!reply.read_bool().unwrap());
+        // Handle dan layanan tak dikenal harus error jelas.
+        assert!(driver.transact(999, PING_TRANSACTION, Parcel::new()).is_err());
+        assert!(driver.transact_by_name("tidak-ada", PING_TRANSACTION, Parcel::new()).is_err());
+    }
+}
+
+// ---- Intent + ActivityManager mini ----
+use std::collections::HashMap as IntentMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClarissaIntent {
+    pub action: String,
+    pub target: Option<String>,
+    pub extras: IntentMap<String, String>,
+}
+impl ClarissaIntent {
+    pub fn new(action: &str) -> Self { ClarissaIntent { action: action.into(), target: None, extras: IntentMap::new() } }
+    pub fn to(mut self, target: &str) -> Self { self.target = Some(target.into()); self }
+    pub fn put_extra(mut self, k: &str, v: &str) -> Self { self.extras.insert(k.into(), v.into()); self }
+}
+
+pub struct ActivityManager {
+    pub stack: Vec<Activity>,
+    pub log: Vec<String>,
+}
+impl ActivityManager {
+    pub fn new() -> Self { ActivityManager { stack: Vec::new(), log: Vec::new() } }
+    pub fn start_activity(&mut self, intent: &ClarissaIntent) -> Result<String, String> {
+        let name = intent.target.clone().ok_or("intent implisit belum didukung")?;
+        if let Some(top) = self.stack.last_mut() { top.pause(); }
+        let mut act = Activity::new(&name);
+        act.start(); act.resume();
+        self.log.push(format!("startActivity {} aksi {}", name, intent.action));
+        self.stack.push(act);
+        Ok(name)
+    }
+    pub fn finish(&mut self) -> Option<String> {
+        let mut act = self.stack.pop()?;
+        act.pause(); act.stop(); act.destroy();
+        if let Some(top) = self.stack.last_mut() { top.resume(); }
+        Some(act.name)
+    }
+    pub fn top(&self) -> Option<&str> { self.stack.last().map(|a| a.name.as_str()) }
 }
