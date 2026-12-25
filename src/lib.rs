@@ -1565,3 +1565,531 @@ impl ContentProvider {
         if index < self.rows.len() { self.rows.remove(index); true } else { false }
     }
 }
+
+// ---- Class loading + method resolution DEX asli ----
+// Jembatan parser -> interpreter: baca type_ids, method_ids, class_data
+// (ULEB128) dan code_item dari classes.dex sungguhan, cari method pakai
+// nama kelas + nama method, lalu jalankan. invoke-static memakai format
+// 35c asli DEX (3 code unit), bukan format sederhana run_dex_program.
+// Batas jujur: baru method static berargumen/return int, tanpa objek,
+// tanpa method framework (mis. android.util.Log) — itu tahap berikutnya.
+pub const DEX_ACC_STATIC: u32 = 0x0008;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DexMethod {
+    pub method_idx: u32,
+    pub class: String,
+    pub name: String,
+    pub access_flags: u32,
+    pub registers: u16,
+    pub ins: u16,
+    pub code: Vec<u16>,
+}
+
+fn dex_u16(data: &[u8], off: usize) -> Result<u16, String> {
+    data.get(off..off + 2)
+        .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| "DEX terpotong (u16)".into())
+}
+
+fn dex_u32(data: &[u8], off: usize) -> Result<u32, String> {
+    data.get(off..off + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| "DEX terpotong (u32)".into())
+}
+
+/// Nama tipe dari type_idx, mis. "Lcom/contoh/Halo;".
+fn dex_type_name(data: &[u8], strings: &[String], type_idx: u32) -> Result<String, String> {
+    let type_ids_off = dex_u32(data, 68)? as usize;
+    let descriptor_idx = dex_u32(data, type_ids_off + type_idx as usize * 4)?;
+    strings
+        .get(descriptor_idx as usize)
+        .cloned()
+        .ok_or_else(|| format!("type_idx {type_idx} di luar string pool"))
+}
+
+/// (kelas, nama) dari method_idx di tabel method_ids, termasuk method
+/// eksternal/framework yang tidak punya code di DEX ini.
+pub fn dex_method_ref(data: &[u8], method_idx: u32) -> Result<(String, String), String> {
+    let info = parse_dex(data)?;
+    if method_idx >= info.method_count {
+        return Err(format!("method_idx {method_idx} di luar tabel method_ids"));
+    }
+    let strings = dex_strings(data)?;
+    let method_ids_off = dex_u32(data, 92)? as usize;
+    let p = method_ids_off + method_idx as usize * 8;
+    let class_idx = dex_u16(data, p)? as u32;
+    let name_idx = dex_u32(data, p + 4)?;
+    let class = dex_type_name(data, &strings, class_idx)?;
+    let name = strings
+        .get(name_idx as usize)
+        .cloned()
+        .ok_or_else(|| "nama method di luar string pool".to_string())?;
+    Ok((class, name))
+}
+
+/// Semua method yang terdefinisi di DEX ini (direct + virtual dari
+/// class_data tiap class_def), lengkap dengan bytecode code_item-nya.
+/// Method abstrak/native (code_off = 0) ikut terdaftar dengan code kosong.
+pub fn dex_methods(data: &[u8]) -> Result<Vec<DexMethod>, String> {
+    let info = parse_dex(data)?;
+    let defs_off = dex_u32(data, 100)? as usize;
+    let mut out = Vec::new();
+    for i in 0..info.class_count as usize {
+        let p = defs_off + i * 32;
+        let class_data_off = dex_u32(data, p + 24)? as usize;
+        if class_data_off == 0 {
+            continue;
+        }
+        let mut off = class_data_off;
+        let (static_fields, n) = read_uleb128(data, off)?;
+        off = n;
+        let (instance_fields, n) = read_uleb128(data, off)?;
+        off = n;
+        let (direct_methods, n) = read_uleb128(data, off)?;
+        off = n;
+        let (virtual_methods, n) = read_uleb128(data, off)?;
+        off = n;
+        for _ in 0..static_fields + instance_fields {
+            let (_, n) = read_uleb128(data, off)?; // field_idx_diff
+            off = n;
+            let (_, n) = read_uleb128(data, off)?; // access_flags
+            off = n;
+        }
+        // direct_methods lalu virtual_methods; method_idx_diff
+        // diakumulasi ulang dari 0 di tiap daftar.
+        for count in [direct_methods, virtual_methods] {
+            let mut method_idx: u32 = 0;
+            for _ in 0..count {
+                let (diff, n) = read_uleb128(data, off)?;
+                off = n;
+                method_idx += diff;
+                let (access_flags, n) = read_uleb128(data, off)?;
+                off = n;
+                let (code_off, n) = read_uleb128(data, off)?;
+                off = n;
+                let (class, name) = dex_method_ref(data, method_idx)?;
+                let (registers, ins, code) = if code_off == 0 {
+                    (0, 0, Vec::new())
+                } else {
+                    let c = code_off as usize;
+                    let registers = dex_u16(data, c)?;
+                    let ins = dex_u16(data, c + 2)?;
+                    let insns_size = dex_u32(data, c + 12)? as usize;
+                    let mut code = Vec::with_capacity(insns_size);
+                    for k in 0..insns_size {
+                        code.push(dex_u16(data, c + 16 + k * 2)?);
+                    }
+                    (registers, ins, code)
+                };
+                out.push(DexMethod {
+                    method_idx,
+                    class,
+                    name,
+                    access_flags,
+                    registers,
+                    ins,
+                    code,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Cari method terdefinisi pakai descriptor kelas + nama, mis.
+/// dex_resolve_method(dex, "Lcom/contoh/Halo;", "hitung").
+pub fn dex_resolve_method(data: &[u8], class: &str, name: &str) -> Result<DexMethod, String> {
+    dex_methods(data)?
+        .into_iter()
+        .find(|m| m.class == class && m.name == name)
+        .ok_or_else(|| format!("method {class}->{name} tidak terdefinisi di DEX ini"))
+}
+
+/// Jalankan method static dari classes.dex asli. Argumen int ditaruh di
+/// register parameter terakhir sesuai konvensi DEX (registers - ins).
+pub fn dex_run_static(
+    data: &[u8],
+    class: &str,
+    name: &str,
+    args: &[i32],
+) -> Result<Option<i32>, String> {
+    let methods = dex_methods(data)?;
+    let entry = methods
+        .iter()
+        .find(|m| m.class == class && m.name == name)
+        .ok_or_else(|| format!("method {class}->{name} tidak terdefinisi di DEX ini"))?
+        .clone();
+    if entry.access_flags & DEX_ACC_STATIC == 0 {
+        return Err(format!("{class}->{name} bukan method static"));
+    }
+    dex_exec(data, &methods, &entry, args, 0)
+}
+
+fn dex_exec(
+    data: &[u8],
+    methods: &[DexMethod],
+    method: &DexMethod,
+    args: &[i32],
+    depth: usize,
+) -> Result<Option<i32>, String> {
+    if depth > 64 {
+        return Err("rekursi DEX terlalu dalam".into());
+    }
+    if method.code.is_empty() {
+        return Err(format!(
+            "method {}->{} tidak punya bytecode (abstrak/native)",
+            method.class, method.name
+        ));
+    }
+    if args.len() > method.ins as usize {
+        return Err(format!(
+            "{}->{} menerima {} register parameter, diberi {} argumen",
+            method.class,
+            method.name,
+            method.ins,
+            args.len()
+        ));
+    }
+    let nregs = (method.registers as usize).max(method.ins as usize).max(1);
+    let mut regs = vec![0i32; nregs];
+    let param_base = nregs - method.ins as usize;
+    for (i, arg) in args.iter().enumerate() {
+        regs[param_base + i] = *arg;
+    }
+    let code = &method.code;
+    let mut result: Option<i32> = None;
+    let mut pc: usize = 0;
+    let mut steps = 0u64;
+    macro_rules! reg {
+        ($i:expr) => {
+            *regs
+                .get($i)
+                .ok_or_else(|| format!("register v{} di luar frame", $i))?
+        };
+    }
+    macro_rules! set_reg {
+        ($i:expr, $v:expr) => {
+            match regs.get_mut($i) {
+                Some(slot) => *slot = $v,
+                None => return Err(format!("register v{} di luar frame", $i)),
+            }
+        };
+    }
+    loop {
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err("batas langkah DEX tercapai".into());
+        }
+        let insn = *code.get(pc).ok_or("pc DEX keluar dari method")?;
+        let op = (insn & 0xFF) as u8;
+        let a = ((insn >> 8) & 0xF) as usize;
+        let b = ((insn >> 12) & 0xF) as usize;
+        match op {
+            0x00 => pc += 1, // nop
+            0x01 => {
+                let v = reg!(b);
+                set_reg!(a, v);
+                pc += 1;
+            } // move
+            0x0A => {
+                set_reg!(a, result.unwrap_or(0));
+                pc += 1;
+            } // move-result
+            0x0E => return Ok(None), // return-void
+            0x0F => return Ok(Some(reg!(a))), // return
+            0x12 => {
+                let v = b as i32;
+                set_reg!(a, if v & 8 != 0 { v - 16 } else { v });
+                pc += 1;
+            } // const/4
+            0x13 => {
+                let v = *code.get(pc + 1).ok_or("const/16 terpotong")? as i16 as i32;
+                set_reg!(a, v);
+                pc += 2;
+            }
+            0x14 => {
+                let lo = *code.get(pc + 1).ok_or("const terpotong")? as u32;
+                let hi = *code.get(pc + 2).ok_or("const terpotong")? as u32;
+                set_reg!(a, ((hi << 16) | lo) as i32);
+                pc += 3;
+            }
+            0x28 => {
+                let off = ((insn >> 8) & 0xFF) as u8 as i8 as i32;
+                pc = (pc as i32 + off) as usize;
+            } // goto
+            0x32..=0x37 => {
+                let off = *code.get(pc + 1).ok_or("if terpotong")? as i16 as i32;
+                let (x, y) = (reg!(a), reg!(b));
+                let take = match op {
+                    0x32 => x == y,
+                    0x33 => x != y,
+                    0x34 => x < y,
+                    0x35 => x >= y,
+                    0x36 => x > y,
+                    _ => x <= y,
+                };
+                pc = if take { (pc as i32 + off) as usize } else { pc + 2 };
+            }
+            0x71 | 0x77 => {
+                // invoke-static {vC..vG}, method@idx (35c) /
+                // invoke-static/range {vCCCC..}, method@idx (3rc)
+                let method_idx = *code.get(pc + 1).ok_or("invoke terpotong")? as u32;
+                let arg_regs: Vec<usize> = if op == 0x71 {
+                    let count = a;
+                    let regs_word = *code.get(pc + 2).ok_or("invoke terpotong")?;
+                    let mut v: Vec<usize> = (0..4)
+                        .map(|k| ((regs_word >> (k * 4)) & 0xF) as usize)
+                        .collect();
+                    v.push(b); // vG
+                    v.truncate(count);
+                    v
+                } else {
+                    let count = ((insn >> 8) & 0xFF) as usize;
+                    let first = *code.get(pc + 2).ok_or("invoke terpotong")? as usize;
+                    (0..count).map(|k| first + k).collect()
+                };
+                let mut call_args = Vec::with_capacity(arg_regs.len());
+                for r in arg_regs {
+                    call_args.push(reg!(r));
+                }
+                let target = methods
+                    .iter()
+                    .find(|m| m.method_idx == method_idx)
+                    .ok_or_else(|| {
+                        let (c, n) = dex_method_ref(data, method_idx)
+                            .unwrap_or_else(|_| ("?".into(), "?".into()));
+                        format!("method eksternal {c}->{n} belum ada framework-nya")
+                    })?;
+                if target.access_flags & DEX_ACC_STATIC == 0 {
+                    return Err(format!(
+                        "invoke-static ke {}->{} yang bukan static",
+                        target.class, target.name
+                    ));
+                }
+                result = dex_exec(data, methods, target, &call_args, depth + 1)?;
+                pc += 3;
+            }
+            0x90..=0x97 => {
+                let c = *code.get(pc + 1).ok_or("aritmetika terpotong")?;
+                let (x, y) = (reg!((c & 0xFF) as usize), reg!((c >> 8) as usize));
+                let v = match op {
+                    0x90 => x.wrapping_add(y),
+                    0x91 => x.wrapping_sub(y),
+                    0x92 => x.wrapping_mul(y),
+                    0x93 => {
+                        if y == 0 {
+                            return Err("pembagian nol DEX".into());
+                        }
+                        x / y
+                    }
+                    0x94 => {
+                        if y == 0 {
+                            return Err("pembagian nol DEX".into());
+                        }
+                        x % y
+                    }
+                    0x95 => x & y,
+                    0x96 => x | y,
+                    _ => x ^ y,
+                };
+                set_reg!(a, v);
+                pc += 2;
+            }
+            0xB0..=0xB7 => {
+                // add/sub/mul/div/rem/and/or/xor-int/2addr vA, vB
+                let (x, y) = (reg!(a), reg!(b));
+                let v = match op {
+                    0xB0 => x.wrapping_add(y),
+                    0xB1 => x.wrapping_sub(y),
+                    0xB2 => x.wrapping_mul(y),
+                    0xB3 => {
+                        if y == 0 {
+                            return Err("pembagian nol DEX".into());
+                        }
+                        x / y
+                    }
+                    0xB4 => {
+                        if y == 0 {
+                            return Err("pembagian nol DEX".into());
+                        }
+                        x % y
+                    }
+                    0xB5 => x & y,
+                    0xB6 => x | y,
+                    _ => x ^ y,
+                };
+                set_reg!(a, v);
+                pc += 1;
+            }
+            0xD8 => {
+                let c = *code.get(pc + 1).ok_or("lit8 terpotong")?;
+                let v = reg!((c & 0xFF) as usize).wrapping_add((c >> 8) as u8 as i8 as i32);
+                set_reg!(a, v);
+                pc += 2;
+            } // add-int/lit8
+            _ => return Err(format!("opcode DEX 0x{op:02x} belum didukung")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod dex_class_loading_tests {
+    use super::*;
+
+    /// Bangun classes.dex minimal tapi sah secara struktur:
+    /// Lcom/contoh/Halo; dengan static kuadrat(I)I dan hitung()I.
+    /// hitung: const/16 v0, 71; invoke-static {v0}, kuadrat;
+    ///         move-result v0; return v0  -> 5041
+    /// kuadrat: mul-int v0, v1, v1; return v0 (param di v1)
+    fn synthetic_dex() -> Vec<u8> {
+        let strings = ["Lcom/contoh/Halo;", "I", "hitung", "kuadrat"];
+        // Tata letak: header 112 | string_ids | type_ids | proto_ids |
+        // method_ids | class_defs | data string | class_data | code_items
+        let header = 112usize;
+        let string_ids_off = header;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 2 * 4; // tipe: Halo, I
+        let method_ids_off = proto_ids_off + 12; // 1 proto
+        let class_defs_off = method_ids_off + 2 * 8; // 2 method
+        let mut data_off = class_defs_off + 32;
+        let mut string_data_offs = Vec::new();
+        for s in strings {
+            string_data_offs.push(data_off);
+            data_off += 1 + s.len() + 1; // uleb len + utf8 + NUL
+        }
+        let class_data_off = data_off;
+        // class_data: 0 static, 0 instance, 2 direct, 0 virtual,
+        // lalu per method: idx_diff, access (public static=0x9), code_off.
+        // code_off belum tahu: hitung ukurannya dulu (uleb < 128 = 1 byte,
+        // code_off bisa 2 byte; pakai padding biar pasti 2 byte).
+        let code_hitung_off = class_data_off + 4 + 2 * (1 + 1 + 2);
+        let code_kuadrat_off = code_hitung_off + 16 + 7 * 2;
+        let total = code_kuadrat_off + 16 + 3 * 2;
+        let mut dex = vec![0u8; total];
+        let put32 = |dex: &mut Vec<u8>, off: usize, v: u32| {
+            dex[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put16 = |dex: &mut Vec<u8>, off: usize, v: u16| {
+            dex[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        put32(&mut dex, 32, total as u32); // file_size
+        put32(&mut dex, 36, 112); // header_size
+        put32(&mut dex, 40, 0x1234_5678); // endian_tag
+        put32(&mut dex, 56, strings.len() as u32);
+        put32(&mut dex, 60, string_ids_off as u32);
+        put32(&mut dex, 64, 2);
+        put32(&mut dex, 68, type_ids_off as u32);
+        put32(&mut dex, 72, 1);
+        put32(&mut dex, 76, proto_ids_off as u32);
+        put32(&mut dex, 88, 2);
+        put32(&mut dex, 92, method_ids_off as u32);
+        put32(&mut dex, 96, 1);
+        put32(&mut dex, 100, class_defs_off as u32);
+        for (i, off) in string_data_offs.iter().enumerate() {
+            put32(&mut dex, string_ids_off + i * 4, *off as u32);
+            dex[*off] = strings[i].len() as u8;
+            dex[*off + 1..*off + 1 + strings[i].len()].copy_from_slice(strings[i].as_bytes());
+        }
+        put32(&mut dex, type_ids_off, 0); // tipe 0 = Lcom/contoh/Halo;
+        put32(&mut dex, type_ids_off + 4, 1); // tipe 1 = I
+        // proto 0: shorty "I"(1), return I(1), params 0
+        put32(&mut dex, proto_ids_off, 1);
+        put32(&mut dex, proto_ids_off + 4, 1);
+        // method 0 = hitung (nama idx 2), method 1 = kuadrat (nama idx 3)
+        put16(&mut dex, method_ids_off, 0);
+        put16(&mut dex, method_ids_off + 2, 0);
+        put32(&mut dex, method_ids_off + 4, 2);
+        put16(&mut dex, method_ids_off + 8, 0);
+        put16(&mut dex, method_ids_off + 10, 0);
+        put32(&mut dex, method_ids_off + 12, 3);
+        // class_def: class_idx 0, access public, superclass none,
+        // class_data_off di +24
+        put32(&mut dex, class_defs_off, 0);
+        put32(&mut dex, class_defs_off + 4, 1);
+        put32(&mut dex, class_defs_off + 8, u32::MAX);
+        put32(&mut dex, class_defs_off + 16, u32::MAX);
+        put32(&mut dex, class_defs_off + 24, class_data_off as u32);
+        // class_data
+        let mut p = class_data_off;
+        for v in [0u8, 0, 2, 0] {
+            dex[p] = v;
+            p += 1;
+        }
+        let put_uleb = |dex: &mut Vec<u8>, p: &mut usize, mut v: u32| {
+            loop {
+                let mut byte = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                dex[*p] = byte;
+                *p += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+        put_uleb(&mut dex, &mut p, 0); // hitung idx_diff 0
+        put_uleb(&mut dex, &mut p, 0x9);
+        put_uleb(&mut dex, &mut p, code_hitung_off as u32);
+        put_uleb(&mut dex, &mut p, 1); // kuadrat idx_diff 1
+        put_uleb(&mut dex, &mut p, 0x9);
+        put_uleb(&mut dex, &mut p, code_kuadrat_off as u32);
+        assert_eq!(p, code_hitung_off);
+        // code_item hitung: registers 2, ins 0, outs 1
+        put16(&mut dex, code_hitung_off, 2);
+        put16(&mut dex, code_hitung_off + 4, 1);
+        put32(&mut dex, code_hitung_off + 12, 7);
+        let hitung: [u16; 7] = [
+            0x0013, 71, // const/16 v0, 71
+            0x0171, 1, 0x0000, // invoke-static {v0}, method@1 (kuadrat)
+            0x000A, // move-result v0
+            0x000F, // return v0
+        ];
+        for (i, unit) in hitung.iter().enumerate() {
+            put16(&mut dex, code_hitung_off + 16 + i * 2, *unit);
+        }
+        // code_item kuadrat: registers 2, ins 1 (param v1), outs 0
+        put16(&mut dex, code_kuadrat_off, 2);
+        put16(&mut dex, code_kuadrat_off + 2, 1);
+        put32(&mut dex, code_kuadrat_off + 12, 3);
+        let kuadrat: [u16; 3] = [0x0092, 0x0101, 0x000F]; // mul-int v0,v1,v1; return v0
+        for (i, unit) in kuadrat.iter().enumerate() {
+            put16(&mut dex, code_kuadrat_off + 16 + i * 2, *unit);
+        }
+        dex
+    }
+
+    #[test]
+    fn dex_method_resolution_dan_run_static() {
+        let dex = synthetic_dex();
+        let methods = dex_methods(&dex).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].class, "Lcom/contoh/Halo;");
+        assert_eq!(methods[0].name, "hitung");
+        assert_eq!(methods[1].name, "kuadrat");
+        assert_eq!(methods[1].ins, 1);
+
+        let m = dex_resolve_method(&dex, "Lcom/contoh/Halo;", "kuadrat").unwrap();
+        assert_eq!(m.method_idx, 1);
+        assert_eq!(m.access_flags & DEX_ACC_STATIC, DEX_ACC_STATIC);
+
+        // Entry tanpa argumen memanggil kuadrat(71) lewat invoke-static 35c.
+        assert_eq!(
+            dex_run_static(&dex, "Lcom/contoh/Halo;", "hitung", &[]).unwrap(),
+            Some(5041)
+        );
+        // Entry langsung dengan argumen: param masuk register terakhir.
+        assert_eq!(
+            dex_run_static(&dex, "Lcom/contoh/Halo;", "kuadrat", &[12]).unwrap(),
+            Some(144)
+        );
+        // Method yang tidak ada: error jelas, bukan panik.
+        assert!(dex_run_static(&dex, "Lcom/contoh/Halo;", "tidakAda", &[]).is_err());
+        assert!(dex_resolve_method(&dex, "Lcom/lain/X;", "hitung").is_err());
+        // Argumen kebanyakan ditolak.
+        assert!(dex_run_static(&dex, "Lcom/contoh/Halo;", "kuadrat", &[1, 2]).is_err());
+    }
+}
