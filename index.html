@@ -53,6 +53,14 @@ function home(){
     <button class="app" onclick="playstore()"><span class="ico" style="background:#1565c0">▶</span>Play Store</button>
     <button class="app" onclick="game()"><span class="ico" style="background:#6a1b9a">◆</span>Game Ular</button>
     <button class="app" onclick="aplikasiSaya()"><span class="ico" style="background:#00838f">▣</span>Aplikasi Saya</button>
+    <button class="app" onclick="kalkulator()"><span class="ico" style="background:#ef6c00">÷</span>Kalkulator</button>
+    <button class="app" onclick="catatan()"><span class="ico" style="background:#f9a825">✎</span>Catatan</button>
+    <button class="app" onclick="jamApp()"><span class="ico" style="background:#37474f">◷</span>Jam</button>
+    <button class="app" onclick="pesan()"><span class="ico" style="background:#1e88e5">✉</span>Pesan</button>
+    <button class="app" onclick="telepon()"><span class="ico" style="background:#43a047">☎</span>Telepon</button>
+    <button class="app" onclick="browserApp()"><span class="ico" style="background:#3949ab">◎</span>Browser</button>
+    <button class="app" onclick="galeri()"><span class="ico" style="background:#d81b60">❀</span>Galeri</button>
+    <button class="app" onclick="musik()"><span class="ico" style="background:#8e24aa">♫</span>Musik</button>
   </div>`;
 }
 function win(title,body){screen.innerHTML=`<div class="window"><button class="back" onclick="home()">‹ Kembali</button><h2>${title}</h2>${body}</div>`}
@@ -166,6 +174,100 @@ function game(){
     ular.forEach((s,i)=>{x.fillStyle=i?'#7ac74f':'#c6ff7a';x.fillRect(s.x*20+1,s.y*20+1,18,18)});
     document.getElementById('skor').textContent='Skor: '+skor;
   },180);
+}
+
+function kalkulator(){
+  win('Kalkulator',`<pre id="layar" style="min-height:56px;font-size:26px;text-align:right">0</pre>
+  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+  ${['7','8','9','÷','4','5','6','×','1','2','3','−','0','C','=','+'].map(t=>`<button class="run" style="background:#263238" onclick="tekan('${t}')">${t}</button>`).join('')}
+  </div>`);
+  window.ekspresi='';
+  window.tekan=t=>{
+    const layar=document.getElementById('layar');
+    if(t==='C'){ekspresi='';layar.textContent='0';return}
+    if(t==='='){
+      try{const hasil=Function('return '+ekspresi.replace(/÷/g,'/').replace(/×/g,'*').replace(/−/g,'-'))();
+      layar.textContent=hasil;ekspresi=String(hasil);}catch(e){layar.textContent='Error';ekspresi=''}
+      return;
+    }
+    ekspresi+=t;layar.textContent=ekspresi;
+  };
+}
+function catatan(){
+  const isi=localStorage.getItem('clarissa_catatan')||'';
+  win('Catatan',`<textarea id="cat" style="width:100%;height:320px;background:#0a0e11;color:#e8ecef;border:0;border-radius:10px;padding:12px;font-size:15px" placeholder="Tulis catatan kakak di sini, kesimpan otomatis...">${isi}</textarea>`);
+  document.getElementById('cat').oninput=e=>localStorage.setItem('clarissa_catatan',e.target.value);
+}
+function jamApp(){
+  win('Jam',`<div class="clock" id="jamBesar" style="text-align:center"></div>
+  <p style="text-align:center;color:#cfe3d4" id="tgl"></p>
+  <button class="run" onclick="stopwatch()">Stopwatch mulai/berhenti</button>
+  <p id="sw" style="text-align:center;font-size:22px">00:00.0</p>`);
+  const upd=()=>{const el=document.getElementById('jamBesar');if(!el)return;
+    const d=new Date();el.textContent=d.toTimeString().slice(0,8);
+    document.getElementById('tgl').textContent=d.toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+    setTimeout(upd,500)};
+  upd();
+  let mulai=0,jalan=false,timer=null;
+  window.stopwatch=()=>{
+    if(jalan){clearInterval(timer);jalan=false;return}
+    mulai=Date.now()-(window.swLalu||0);jalan=true;
+    timer=setInterval(()=>{const el=document.getElementById('sw');if(!el){clearInterval(timer);return}
+      const ms=Date.now()-mulai;window.swLalu=ms;
+      el.textContent=String(Math.floor(ms/60000)).padStart(2,'0')+':'+String(Math.floor(ms/1000)%60).padStart(2,'0')+'.'+Math.floor(ms/100)%10;
+    },100);
+  };
+}
+function pesan(){
+  const msgs=JSON.parse(localStorage.getItem('clarissa_pesan')||'[{"dari":"Clarissa OS","isi":"Selamat datang di Clarissa OS, kak!"}]');
+  win('Pesan',`<div id="daftar">${msgs.map(m=>`<div class="folder"><span><b>${m.dari}</b><br><span style="color:#9fb0bd">${m.isi}</span></span></div>`).join('')}</div>
+  <input id="tulis" placeholder="Tulis pesan..." style="width:100%;padding:11px;border-radius:10px;border:0;margin:10px 0;background:#0a0e11;color:#fff">
+  <button class="run" onclick="kirimPesan()">Kirim</button>`);
+  window.kirimPesan=()=>{
+    const v=document.getElementById('tulis').value.trim();if(!v)return;
+    msgs.push({dari:'Kakak',isi:v});
+    msgs.push({dari:'Clarissa OS',isi:'Pesan diterima, kak. Ini balasan otomatis sistem.'});
+    localStorage.setItem('clarissa_pesan',JSON.stringify(msgs));
+    pesan();
+  };
+}
+function telepon(){
+  win('Telepon',`<pre id="nomor" style="min-height:52px;font-size:24px;text-align:center"></pre>
+  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+  ${['1','2','3','4','5','6','7','8','9','*','0','#'].map(t=>`<button class="run" style="background:#263238" onclick="document.getElementById('nomor').textContent+='${t}'">${t}</button>`).join('')}
+  </div><button class="run" style="margin-top:10px" onclick="panggil()">☎ Panggil</button><p id="statusTel" style="text-align:center"></p>`);
+  window.panggil=()=>{
+    const n=document.getElementById('nomor').textContent;
+    document.getElementById('statusTel').textContent=n?('Memanggil '+n+'... (simulasi, Clarissa OS belum punya radio seluler)'):'Masukkan nomor dulu kak.';
+  };
+}
+function browserApp(){
+  win('Browser',`<input id="url" value="https://github.com/agungseptianripaldi-byte/clarissa-os" style="width:100%;padding:11px;border-radius:10px;border:0;margin-bottom:10px;background:#0a0e11;color:#fff">
+  <button class="run" onclick="bukaUrl()">Buka</button>
+  <p style="color:#9fb0bd;font-size:13px">Browser Clarissa OS membuka alamat di tab baru, mesin render-nya masih numpang browser host.</p>`);
+  window.bukaUrl=()=>window.open(document.getElementById('url').value,'_blank');
+}
+function galeri(){
+  const warna=['#1b3a4b','#0d2818','#4a148c','#880e4f','#e65100','#1565c0','#2e7d4f','#6a1b9a'];
+  win('Galeri',`<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+  ${warna.map((w,i)=>`<div onclick="alert('Foto ${i+1} Clarissa OS')" style="background:linear-gradient(150deg,${w},#000);aspect-ratio:1;border-radius:12px;display:grid;place-items:center;font-size:26px;cursor:pointer">❀</div>`).join('')}
+  </div><p style="color:#9fb0bd;font-size:13px">Album bawaan Clarissa OS. Foto asli dari kamera belum bisa, kamera host belum disambungkan.</p>`);
+}
+function musik(){
+  win('Musik',`<p style="text-align:center;font-size:44px;margin:16px 0">♫</p>
+  <p style="text-align:center">Nada Clarissa OS<br><span style="color:#9fb0bd">dibuat langsung pakai Web Audio</span></p>
+  <button class="run" onclick="mainMusik()">▶ Putar</button>`);
+  window.mainMusik=()=>{
+    const ctx=new (window.AudioContext||window.webkitAudioContext)();
+    [523.25,587.33,659.25,783.99,659.25,587.33,523.25].forEach((f,i)=>{
+      const o=ctx.createOscillator(),g=ctx.createGain();
+      o.frequency.value=f;o.type='sine';
+      g.gain.setValueAtTime(0.18,ctx.currentTime+i*0.32);
+      g.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+i*0.32+0.3);
+      o.connect(g).connect(ctx.destination);
+      o.start(ctx.currentTime+i*0.32);o.stop(ctx.currentTime+i*0.32+0.32);
+    });
+  };
 }
 home();
 </script></body></html>
